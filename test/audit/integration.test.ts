@@ -325,6 +325,46 @@ describe("audit: integration", () => {
     expect([seen.exitCode, list.exitCode, listMissing.exitCode]).toEqual([1, 1, 1]);
     await harness.dispose();
   });
+
+  it("radar_badge RPC matches GET /badge and tracks focus, hide-item, and mark-seen changes", async () => {
+    setState({ searches: [{ match: "alpha", nodes: [node("o/a", 1)] }] });
+    const { harness } = await boot({}, [lane("a", "is:open alpha")]);
+    const expectBadge = async (expectedNew: number) => {
+      const rpcBadge = (await harness.callRpc("radar_badge", null)) as { new: number; fetchedAt: string };
+      const httpBadge = (await (await harness.fetchHttp("GET", "/badge")).json()) as { new: number; fetchedAt: string };
+      expect(rpcBadge).toEqual(httpBadge);
+      expect(rpcBadge.new).toBe(expectedNew);
+      expect(rpcBadge.fetchedAt).not.toBe("");
+    };
+    try {
+      // First clean refresh seeds seen, so nothing is new yet.
+      await harness.runCli(["refresh"]);
+      await expectBadge(0);
+
+      // Two new items arrive across two repos.
+      setState({ searches: [{ match: "alpha", nodes: [node("o/a", 1), node("o/a", 2), node("o/b", 3)] }] });
+      await harness.runCli(["refresh"]);
+      await expectBadge(2);
+
+      // Focus limits the badge to focused repos; turning Focus off restores the count.
+      await harness.callRpc("radar_scope", { op: "focus", keys: ["o/a"] });
+      await expectBadge(1);
+      await harness.callRpc("radar_focus_set", { enabled: false });
+      await expectBadge(2);
+
+      // Hiding one item drops it from the badge; unhiding brings it back as new.
+      await harness.callRpc("radar_hide_item", { key: "github:o/a#2" });
+      await expectBadge(1);
+      await harness.callRpc("radar_unhide_item", { key: "github:o/a#2" });
+      await expectBadge(2);
+
+      // Marking seen clears the badge.
+      await harness.callRpc("radar_mark_seen", {});
+      await expectBadge(0);
+    } finally {
+      await harness.dispose();
+    }
+  });
 });
 
 describe("audit: poll service", () => {

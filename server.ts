@@ -306,6 +306,7 @@ export type SlackContextView = {
 
 export const rpcContract = defineRpcContract({
   radar_snapshot: { input: z.null(), output: z.any() },
+  radar_badge: { input: z.null(), output: z.object({ new: z.number(), fetchedAt: z.string() }) },
   radar_ai_get: { input: z.null(), output: aiOverrideSchema },
   radar_ai_set: { input: aiOverrideSchema, output: aiOverrideSchema },
   radar_refresh: { input: z.object({ laneId: z.string().optional() }).nullable(), output: z.any() },
@@ -2232,11 +2233,12 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
-  // Read by the rail-badge content script; local auth keeps it to bb app origins.
+  // Backwards-compatible HTTP mirror of radar_badge; local auth keeps it to bb app origins.
   bb.http.route("GET", "/badge", (c) => c.json({ new: newCount(), fetchedAt }));
 
   bb.rpc.register(rpcContract, {
     radar_snapshot: () => snapshot(),
+    radar_badge: () => ({ new: newCount(), fetchedAt }),
     radar_ai_get: () => aiOverride,
     radar_ai_set: async (next) => {
       await bb.storage.kv.set("aiOverride", next);

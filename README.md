@@ -71,9 +71,9 @@ shows whatever is current.
   - Gitstream history: not offered; Gitstream no longer accepts PR writes.
   `bb radar rebase <PR url | owner/repo#n> [--source github|delta] --yes`
   does the same from the CLI (without `--yes` it only says what it would do).
-- **Rail badge**: the unseen count sits on Radar's nav-rail icon. bb does not
-  mount navPanel sidebar accessories yet, so a content script decorates the rail
-  and polls the plugin's local `/badge` route.
+- **Rail badge**: the unseen count sits on Radar's nav-rail icon through bb's
+  native `navPanel` `experimental_useBadge` hook, backed by the `radar_badge`
+  RPC and realtime updates (no content script or `/badge` polling).
 - **Focus**: the meditating-figure icon in the title bar, next to the view tabs, takes a plain-English request ("I don't want to
   see any billing stuff", "only the mobile app"). The model maps it onto the
   repositories on the board, plus the areas of a monorepo if you set `areaRepo`
