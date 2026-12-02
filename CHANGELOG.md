@@ -2,6 +2,12 @@
 
 Notable changes to Radar, newest first. Source releases are tagged `vX.Y.Z`.
 
+## 0.5.7 (2026-12-02)
+
+### Changed
+
+- Replaced the `badge.ts` content-script DOM observer and `/badge` poller with BB's native `navPanel` `experimental_useBadge` hook, backed by the new `radar_badge` RPC and realtime `radar-changed` updates (with reconnect reconciliation). Kept `GET /badge` for backwards compatibility.
+
 ## 0.5.6 (2026-11-24)
 
 ### Fixed

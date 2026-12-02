@@ -7,12 +7,12 @@ import {
   UrlLink,
   useBbNavigate,
   useRealtime,
+  useRealtimeConnectionState,
   useRpc,
   useSettings,
 } from "@get-bb/plugin-sdk/app";
 import type { DraftResult, HiddenEntry, Lane, LaneResult, RadarItem, RadarSnapshot, RebaseResult, ReviewContext, rpcContract, SlackContextView, SlackThreadView } from "./server";
-import type { NewThreadComposerProps, PluginNavPanelProps } from "@get-bb/plugin-sdk/app";
-import { mountRailBadge } from "./badge";
+import type { ExperimentalBadge, NewThreadComposerProps, PluginNavPanelProps } from "@get-bb/plugin-sdk/app";
 import type { AiOverride } from "./ai";
 import type { ExperimentalProviderModelPickerValue } from "@get-bb/plugin-sdk/app";
 import { CATEGORY_LABEL, enabledSources, itemInView, laneInView, moveInView, SOURCE_LABEL, SOURCES, viewFrom, VIEWS, type Category, type Source, type View } from "./lanes";
@@ -76,6 +76,62 @@ function shortAuthor(author: string): string {
 
 function errorText(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
+}
+
+/** Runs `reconcile` only when realtime returns to `connected` after an earlier connection. */
+function useReconnectReconcile(reconcile: () => void): void {
+  const connectionState = useRealtimeConnectionState();
+  const latestReconcile = useRef(reconcile);
+  latestReconcile.current = reconcile;
+  const hasConnected = useRef(false);
+  const previousState = useRef(connectionState);
+
+  useEffect(() => {
+    const prev = previousState.current;
+    previousState.current = connectionState;
+    if (connectionState !== "connected") return;
+    if (!hasConnected.current) {
+      hasConnected.current = true;
+      return;
+    }
+    if (prev !== "connected") latestReconcile.current();
+  }, [connectionState]);
+}
+
+function normalizeBadgeCount(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return 0;
+  return Math.floor(value);
+}
+
+function useRadarBadge(): ExperimentalBadge | null {
+  const rpc = useRpc<typeof rpcContract>();
+  const [count, setCount] = useState(0);
+  const latestRead = useRef(0);
+
+  const refetch = useCallback(() => {
+    const token = ++latestRead.current;
+    void rpc
+      .call("radar_badge", null)
+      .then((result) => {
+        if (latestRead.current !== token) return;
+        setCount(normalizeBadgeCount(result?.new));
+      })
+      .catch(() => {
+        // Server restarting or plugin reloading; keep the last known count.
+      });
+  }, [rpc]);
+
+  useEffect(() => {
+    refetch();
+    return () => {
+      latestRead.current += 1;
+    };
+  }, [refetch]);
+
+  useRealtime("radar-changed", refetch);
+  useReconnectReconcile(refetch);
+
+  return count > 0 ? { count, label: `${count} new in Radar` } : null;
 }
 
 function useRadar() {
@@ -1917,6 +1973,6 @@ export default definePluginApp((app) => {
     icon: "Radar",
     path: "board",
     component: RadarPage,
+    experimental_useBadge: useRadarBadge,
   });
-  app.contentScripts.register({ id: "rail-badge", mount: mountRailBadge });
 });
