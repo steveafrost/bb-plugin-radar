@@ -21,7 +21,10 @@
   box-sizing: border-box;
 }
 
-.radar-frame {
+/* The settings sections and the title-bar header render outside .radar-frame, so they need the tokens too. */
+.radar-frame,
+.radar-header-anchor,
+.radar-settings {
   --r-text: var(--ink, var(--foreground));
   --r-muted: var(--muted-foreground);
   --r-faint: var(--subtle-foreground, var(--muted-foreground));
@@ -84,6 +87,10 @@
 
 /* top bar */
 .radar-bar {
+  /* Positioned, and a size container, so its popovers can anchor to it when the pane is narrow. */
+  position: relative;
+  z-index: 30;
+  container-type: inline-size;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -800,13 +807,6 @@
   padding: 12px;
 }
 
-/* bb's "Close pane" × has no use on Radar's single-pane board and the SDK has no
-   opt-out, so hide it only in the title bar that holds Radar's header content
-   (.radar-header-anchor, rendered through navPanel.headerContent). */
-header:has(.radar-header-anchor) button[aria-label="Close pane"] {
-  display: none;
-}
-
 .radar-views__dot {
   position: absolute;
   top: 6px;
@@ -816,6 +816,12 @@ header:has(.radar-header-anchor) button[aria-label="Close pane"] {
   border-radius: 999px;
   background: var(--r-accent);
   box-shadow: 0 0 0 2px var(--canvas, var(--background));
+}
+/* In a menu row the dot sits in the row's flow, not over the popover's corner. */
+.radar-views__dot--inline {
+  position: static;
+  flex: none;
+  box-shadow: none;
 }
 
 .radar-focus[data-on] {
@@ -839,6 +845,7 @@ header:has(.radar-header-anchor) button[aria-label="Close pane"] {
   right: 0;
   width: min(340px, calc(100vw - 32px));
   max-height: min(70vh, 540px);
+  overflow-x: hidden;
   overflow-y: auto;
   padding: 4px;
   text-align: left;
@@ -880,8 +887,14 @@ header:has(.radar-header-anchor) button[aria-label="Close pane"] {
   background: var(--r-fill);
 }
 .radar-filter__trigger {
+  position: relative;
   justify-content: center;
   line-height: 1;
+}
+/* Top right corner, clear of the chevron. */
+.radar-filter__trigger .radar-views__dot {
+  top: 4px;
+  right: 2px;
 }
 .radar-filter__chevron {
   width: 16px;
@@ -906,7 +919,8 @@ header:has(.radar-header-anchor) button[aria-label="Close pane"] {
 .radar-filter__submenu {
   animation: radar-filter-in 160ms ease-out;
 }
-.radar-filter__main {
+/* Only when coming back from the Zen submenu; the popover's first open does not slide. */
+.radar-filter__main--back {
   animation: radar-filter-back 160ms ease-out;
 }
 @keyframes radar-filter-in {
@@ -918,7 +932,7 @@ header:has(.radar-header-anchor) button[aria-label="Close pane"] {
   to { opacity: 1; transform: translateX(0); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .radar-filter__submenu, .radar-filter__main { animation: none; }
+  .radar-filter__submenu, .radar-filter__main--back { animation: none; }
 }
 .radar-scope__ask {
   display: flex;
@@ -1309,6 +1323,18 @@ header:has(.radar-header-anchor) button[aria-label="Close pane"] {
 }
 .radar-hidden__pop {
   width: min(360px, calc(100vw - 32px));
+}
+/* Narrow or split pane: a popover hung from its trigger's right edge would run past the pane's
+   left edge, so hang the Filter, Zen and Hidden popovers from the toolbar and cap them to it. */
+@container (max-width: 600px) {
+  .radar-bar .radar-scope {
+    position: static;
+  }
+  .radar-bar .radar-scope__pop {
+    top: calc(100% + 2px);
+    right: 0;
+    max-width: 100%;
+  }
 }
 .radar-hidden__head {
   display: flex;

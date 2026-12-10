@@ -351,6 +351,7 @@ export async function mcpTool(
   fetchImpl: typeof fetch = fetch,
 ): Promise<string> {
   let response: Response;
+  let body: string;
   try {
     response = await fetchImpl(url, {
       method: "POST",
@@ -362,6 +363,8 @@ export async function mcpTool(
       },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
     });
+    // Reading the body can be aborted too; treat it like the request itself.
+    body = await response.text();
   } catch {
     if (signal.aborted) throw new Error("cancelled");
     throw new Error("Slack (Tool Gateway) could not be reached.");
@@ -369,7 +372,7 @@ export async function mcpTool(
   if (response.status === 401 || response.status === 403) throw new SlackAuthError(`Slack (Tool Gateway) refused the token (HTTP ${response.status}).`);
   // A 429 may carry a plain-text or empty body, so classify it before parsing.
   if (response.status === 429) throw new SlackRateLimited("Slack rate limit hit; Radar will retry next sweep.");
-  const reply = parseRpcBody(await response.text(), response.headers.get("content-type") ?? "");
+  const reply = parseRpcBody(body, response.headers.get("content-type") ?? "");
   const texts = (reply.result?.content ?? []).map((part) => part.text ?? "").filter(Boolean);
   if (texts[0] === "ratelimited") throw new SlackRateLimited("Slack rate limit hit; Radar will retry next sweep.");
   if (reply.error) throw new Error(`Slack (Tool Gateway): ${reply.error.message.slice(0, 200)}`);

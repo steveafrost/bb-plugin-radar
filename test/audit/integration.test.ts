@@ -423,3 +423,133 @@ describe("audit: CLI extras", () => {
     await harness.dispose();
   });
 });
+
+describe("audit: restart and shutdown state", () => {
+  const backup = async (bb: Bb) => {
+    const file = join(mkdtempSync(join(tmpdir(), "radar-restart-")), "data.db");
+    await db(bb).backup(file);
+    return file;
+  };
+  type Snap = { results: Record<string, { items: { number: number; isNew: boolean; canAcknowledge?: boolean }[] }> };
+  const badge = async (harness: Awaited<ReturnType<typeof boot>>["harness"]) => ((await harness.callRpc("radar_badge", null)) as { new: number }).new;
+
+  it("G1 an acknowledged mention stays off the board and the badge after a restart, before any refresh", async () => {
+    const ml = lane("mentions", "is:open mentions:@me");
+    const nodes = [1, 2].map((n) => node("o/r", n, { __typename: "Issue" }));
+    setState({ login: "steve", issueBody: "hey @steve please look", searches: [{ match: "mentions:@me", nodes }] });
+    const { bb, harness } = await boot({}, [ml]);
+    await harness.runCli(["refresh"]);
+    // Something new arrives so both mentions count on the badge, then one is acknowledged.
+    await bb.storage.kv.set("seen", { mentions: [] });
+    await harness.callRpc("radar_acknowledge", { key: "github:o/r#1" });
+    await sleep(300); // the acknowledgement's background sync
+    const file = await backup(bb);
+    await harness.dispose();
+    const second = await restartOn(file, {}, [ml], { seen: { mentions: [] } });
+    const snap = (await second.harness.callRpc("radar_snapshot", null)) as Snap;
+    expect(snap.results.mentions!.items.map((i) => [i.number, i.canAcknowledge])).toEqual([[2, true]]);
+    expect(await badge(second.harness)).toBe(1);
+    await second.harness.dispose();
+  });
+
+  it("G2 items marked seen do not come back as new after a restart", async () => {
+    const a = lane("a", "is:open alpha");
+    setState({ searches: [{ match: "alpha", nodes: [node("o/r", 1)] }] });
+    const { bb, harness } = await boot({}, [a]);
+    await harness.runCli(["refresh"]);
+    setState({ searches: [{ match: "alpha", nodes: [node("o/r", 1), node("o/r", 2)] }] });
+    await harness.runCli(["refresh"]);
+    expect(await badge(harness)).toBe(1);
+    await harness.callRpc("radar_mark_seen", {});
+    // The cached rows follow the mark...
+    const cached = JSON.parse((db(bb).prepare("SELECT result FROM results_cache WHERE lane_id = 'a'").get() as { result: string }).result) as { items: { isNew: boolean }[] };
+    expect(cached.items.map((i) => i.isNew)).toEqual([false, false]);
+    // ...and a cache written before the mark is corrected from the seen set on load.
+    db(bb).prepare("UPDATE results_cache SET result = ? WHERE lane_id = 'a'").run(JSON.stringify({ ...cached, items: cached.items.map((i) => ({ ...i, isNew: true })) }));
+    const file = await backup(bb);
+    const seenValue = await bb.storage.kv.get("seen");
+    await harness.dispose();
+    const second = await restartOn(file, {}, [a], { seen: seenValue });
+    const snap = (await second.harness.callRpc("radar_snapshot", null)) as Snap;
+    expect(snap.results.a!.items.map((i) => i.isNew)).toEqual([false, false]);
+    expect(await badge(second.harness)).toBe(0);
+    await second.harness.dispose();
+  });
+
+  it("G3 a lane first read with a SAML warning still seeds its seen set, so later items are new", async () => {
+    setState({ partialError: true, searches: [{ match: "alpha", nodes: [node("o/r", 1)] }] });
+    const { bb, harness } = await boot({}, [lane("a", "is:open alpha")]);
+    await harness.runCli(["refresh"]);
+    expect(await bb.storage.kv.get("seen")).toEqual({ a: ["github:o/r#1"] });
+    setState({ partialError: true, searches: [{ match: "alpha", nodes: [node("o/r", 1), node("o/r", 2)] }] });
+    await harness.runCli(["refresh"]);
+    expect(await badge(harness)).toBe(1);
+    await harness.dispose();
+  });
+
+  it("G3b a SAML warning on a Mentions lane does not block pruning of long-gone mentions", async () => {
+    const ml = lane("mentions", "is:open mentions:@me");
+    setState({ searches: [{ match: "mentions:@me", nodes: [node("o/r", 1)] }] });
+    const { bb, harness } = await boot({}, [ml]);
+    await harness.runCli(["refresh"]);
+    const row = (await trackedKeys(bb))["github:o/r#1"] as Record<string, unknown>;
+    db(bb).prepare("UPDATE mention_candidates SET candidate = ? WHERE key = ?").run(JSON.stringify({ ...row, seenAt: new Date(Date.now() - 31 * 86_400_000).toISOString() }), "github:o/r#1");
+    const file = await backup(bb);
+    await harness.dispose();
+    setState({ partialError: true, searches: [{ match: "mentions:@me", nodes: [node("o/r", 2)] }] });
+    const second = await restartOn(file, {}, [ml]);
+    await second.harness.runCli(["refresh"]);
+    expect(Object.keys(await trackedKeys(second.bb))).toEqual(["github:o/r#2"]);
+    await second.harness.dispose();
+  });
+
+  it("G4 a refresh cut off by shutdown writes no results cache", async () => {
+    setState({ delayMs: 1500, searches: [{ match: "alpha", nodes: [node("o/r", 1)] }] });
+    const { bb, harness } = await boot({}, [lane("a", "is:open alpha")]);
+    const handle = db(bb);
+    const refresh = harness.runCli(["refresh"]);
+    await sleep(200);
+    await harness.dispose();
+    await refresh.catch(() => undefined);
+    if (handle.open) expect(handle.prepare("SELECT COUNT(*) AS n FROM results_meta").get()).toEqual({ n: 0 });
+    expect(harness.logEntries.some((e) => /results cache write failed/.test(e.message))).toBe(false);
+  });
+});
+
+describe("audit: services stop on their signal", () => {
+  it("G5 poll returns at once when stopped during a slow refresh", async () => {
+    setState({ delayMs: 4000, searches: [{ match: "alpha", nodes: [node("o/r", 1)] }] });
+    const { harness } = await boot({}, [lane("a", "is:open alpha")]);
+    const run = harness.runService("poll");
+    await sleep(200);
+    const started = Date.now();
+    run.controller.abort();
+    await run.done;
+    expect(Date.now() - started).toBeLessThan(1000);
+    await harness.dispose();
+  }, 15000);
+
+  it("G5b slack-context returns at once when stopped during its first wait", async () => {
+    setState({ searches: [] });
+    const { harness } = await boot({}, [lane("a", "is:open alpha")]);
+    const run = harness.runService("slack-context");
+    await sleep(50);
+    const started = Date.now();
+    run.controller.abort();
+    await run.done;
+    expect(Date.now() - started).toBeLessThan(1000);
+    await harness.dispose();
+  }, 15000);
+});
+
+describe("audit: slack CLI", () => {
+  it("G6 `slack` on a cold start refreshes before it reads which items have threads", async () => {
+    setState({ searches: [{ match: "alpha", nodes: [node("o/r", 1)] }] });
+    const { bb, harness } = await boot({ slackMcpUrl: "https://gw.example.com/mcp", slackTokenCommand: "echo token" }, [lane("a", "is:open alpha")]);
+    db(bb).prepare("INSERT INTO slack_threads (issue_key, channel_id, thread_ts, channel_name, permalink, latest_ts, synced_ts) VALUES (?, 'C1', '1700000000.000100', 'dev', 'https://slack.example.com/t', '1700000000.000100', '')").run("github:o/r#1");
+    const out = await harness.runCli(["slack", "--json"]);
+    expect(out.exitCode).toBe(0);
+    expect((JSON.parse(out.stdout) as { items: { key: string }[] }).items.map((i) => i.key)).toEqual(["github:o/r#1"]);
+    await harness.dispose();
+  });
+});

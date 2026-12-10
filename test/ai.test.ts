@@ -146,6 +146,17 @@ describe("fallback endpoint for hosts without experimental_ai", () => {
     await expect(complete(Object.create(null), null, "s", "p", 300, 45000, signal, fallback, env, fetchImpl)).rejects.toThrow("empty AI answer");
   });
 
+  it("tells a cancelled request apart from an unreachable endpoint", async () => {
+    const controller = new AbortController();
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async () => {
+      controller.abort();
+      throw new DOMException("This operation was aborted", "AbortError");
+    });
+    await expect(complete(Object.create(null), null, "s", "p", 300, 45000, controller.signal, fallback, env, fetchImpl)).rejects.toThrow("cancelled");
+    fetchImpl.mockRejectedValue(new TypeError("fetch failed"));
+    await expect(complete(Object.create(null), null, "s", "p", 300, 45000, signal, fallback, env, fetchImpl)).rejects.toThrow("could not be reached");
+  });
+
   it("accepts only https endpoints", () => {
     expect(fallbackBaseUrl("https://proxy.example.com/")).toBe("https://proxy.example.com");
     expect(fallbackBaseUrl("http://proxy.example.com")).toBe("");
