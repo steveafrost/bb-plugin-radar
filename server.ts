@@ -700,16 +700,14 @@ export default async function plugin(bb: BbPluginApi) {
    */
   function syncMentions(): Promise<void> {
     mentionSync = mentionSync.catch(() => {}).then(async () => {
-      if (!githubLogin) return;
+      // A shutdown aborts the scans; their failures must not be written as mention state.
+      if (disposed || !githubLogin) return;
       const mentionLanes = lanes.filter(isMentionLane);
       const current = new Map<string, RadarItem>();
       for (const lane of mentionLanes) {
         for (const item of results[lane.id]?.items ?? []) if (item.source === "github") current.set(item.key, item);
       }
-      const complete = mentionLanes.every((lane) => {
-        const result = results[lane.id];
-        return result !== undefined && !result.loading && result.fetchedAt !== "" && result.error === "";
-      });
+      const complete = mentionLanes.every((lane) => laneReadFully(lane, results[lane.id]));
       const now = Date.now();
       const nowIso = new Date(now).toISOString();
       const next: typeof trackedMentions = {};
@@ -737,6 +735,7 @@ export default async function plugin(bb: BbPluginApi) {
       }
       const generations = new Map([...current.keys()].map(key => [key, mentions.metadata(key).generation]));
       const { scannedKeys } = await mentions.reconcile([...current.values()], githubLogin, due);
+      if (disposed) return;
       for (const key of scannedKeys) {
         const item = current.get(key);
         if (item !== undefined && trackedMentions[key] !== undefined) trackedMentions[key]!.updatedAt = item.updatedAt;
@@ -798,9 +797,22 @@ export default async function plugin(bb: BbPluginApi) {
       const row = cached.get(lane.id);
       if (row === undefined || row.query_key !== laneQueryKey(lane)) continue;
       const result = laneResultSchema.safeParse(parseRow(row.result));
-      if (result.success) results[lane.id] = { ...result.data, loading: false };
+      if (!result.success) continue;
+      // `seen` is the truth for "new": a mark-seen after the last cache write must survive a restart.
+      const seenKeys = seen[lane.id];
+      const known = seenKeys === undefined ? null : new Set(seenKeys);
+      results[lane.id] = {
+        ...result.data,
+        items: known === null ? result.data.items : result.data.items.map((item) => ({ ...item, isNew: !known.has(item.key) })),
+        loading: false,
+      };
     }
     if (meta !== undefined) fetchedAt = meta.fetched_at;
+    // Bind the stored mention state to the cached Mentions-lane items, so acknowledged mentions
+    // stay off the board and the badge until the first refresh.
+    mentions.hydrate(
+      lanes.filter(isMentionLane).flatMap((lane) => (results[lane.id]?.items ?? []).filter((item) => item.source === "github").map((item) => item.key)),
+    );
   }
   const persistResults = async () =>
     saveResultsRows(
@@ -1051,6 +1063,8 @@ export default async function plugin(bb: BbPluginApi) {
           break;
         }
       }
+      // A shutdown cut the read short: keep the stored index as it is.
+      if (disposed) return;
       // A capped read keeps names indexed before, so the index never shrinks to the first pages.
       if (!complete && labelIndex !== null) names.push(...labelIndex.names);
       if (names.length > 0) {
@@ -1136,7 +1150,7 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   /** Every source in parallel; a failing host is reported without hiding the others' items. */
-  async function fetchLane(lane: Lane): Promise<{ items: Item[]; fetched: number; error: string; checkedSources: Source[] }> {
+  async function fetchLane(lane: Lane): Promise<{ items: Item[]; fetched: number; error: string; checkedSources: Source[]; complete: boolean }> {
     // Sources that are not configured are skipped, so default and shared lanes work anywhere.
     const enabled = enabledSources();
     const sources = lane.sources.filter((source) => enabled.includes(source));
@@ -1164,7 +1178,19 @@ export default async function plugin(bb: BbPluginApi) {
     const sorted = applyFilter(raw, lane.filter, Date.now(), config.maxAgeDays)
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
       .slice(0, lane.limit ?? 30);
-    return { items: sorted, fetched: raw.length, error: [...errors, ...warnings].join(" · "), checkedSources };
+    // `complete`: every source answered. A warning (results behind SAML) is not a failed read.
+    return { items: sorted, fetched: raw.length, error: [...errors, ...warnings].join(" · "), checkedSources, complete: errors.length === 0 };
+  }
+
+  /** True when the lane's last read covered every configured source; non-fatal warnings do not count against it. */
+  function laneReadFully(lane: Lane, result: LaneResult | undefined): boolean {
+    if (result === undefined || result.loading || result.fetchedAt === "") return false;
+    // Results cached before `checkedSources` existed only have the error text to go by.
+    if (result.checkedSources === undefined) return result.error === "";
+    const checked = result.checkedSources;
+    const enabled = enabledSources();
+    const sources = lane.sources.filter((source) => enabled.includes(source));
+    return sources.length > 0 && sources.every((source) => checked.includes(source));
   }
 
   function withNew(laneId: string, items: Item[], complete: boolean): RadarItem[] {
@@ -1211,12 +1237,12 @@ export default async function plugin(bb: BbPluginApi) {
     };
     publish();
     try {
-      const { items, fetched, error, checkedSources } = await fetchLane(lane);
+      const { items, fetched, error, checkedSources, complete } = await fetchLane(lane);
       // An edit during the fetch starts its own refresh; this older result must not win.
       if (disposed || !stillCurrent(lane)) return;
       results[lane.id] = {
         laneId: lane.id,
-        items: withNew(lane.id, items, error === ""),
+        items: withNew(lane.id, items, complete),
         fetched,
         error,
         fetchedAt: new Date().toISOString(),
@@ -1234,13 +1260,22 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function pool<T>(values: T[], worker: (value: T) => Promise<void>) {
     let index = 0;
+    let failed = false;
+    let firstError: unknown;
     const runners = Array.from({ length: Math.min(LANE_CONCURRENCY, values.length) }, async () => {
-      while (index < values.length && !disposed) {
+      while (index < values.length && !disposed && !failed) {
         const value = values[index++]!;
-        await worker(value);
+        try {
+          await worker(value);
+        } catch (error) {
+          if (!failed) firstError = error;
+          failed = true;
+        }
       }
     });
-    await Promise.all(runners);
+    // Wait for every runner: a caller must not move on while a sibling is still working.
+    await Promise.allSettled(runners);
+    if (failed) throw firstError;
   }
 
   function refreshAll(): Promise<void> {
@@ -1260,8 +1295,11 @@ export default async function plugin(bb: BbPluginApi) {
           const lane = lanes.find((candidate) => candidate.id === id);
           if (lane !== undefined) await refreshLane(lane);
         });
+        // A shutdown aborted the reads: do not persist what they left behind.
+        if (disposed) return;
         // Mention acknowledgement is optional: its failure must never stop the board updating.
         await syncMentions().catch((error: unknown) => bb.log.warn(`mention sync failed: ${String(error)}`));
+        if (disposed) return;
         fetchedAt = new Date().toISOString();
         reconcileHiddenItems();
         // Drop results and seen sets for lanes that no longer exist.
@@ -1289,6 +1327,8 @@ export default async function plugin(bb: BbPluginApi) {
     try {
       return await complete(bb, aiOverride, system, user, maxTokens, AI_TIMEOUT_MS, controller.signal, aiFallback());
     } catch (error) {
+      // Shutdown cancels the request; that is not an AI failure to record.
+      if (controller.signal.aborted) throw new ToolAborted("AI");
       throw new UserError(error instanceof Error ? error.message : "BB AI completion failed.");
     }
   }
@@ -1425,6 +1465,8 @@ export default async function plugin(bb: BbPluginApi) {
       result.items = result.items.map((item) => (hit(item) ? { ...item, isNew: false } : item));
     }
     await persistSeen();
+    // Keep the cached rows in step, so a restart does not bring the items back as new.
+    await persistResults().catch((error: unknown) => bb.log.warn(`results cache write failed: ${String(error)}`));
     publish();
     return snapshot();
   }
@@ -1440,10 +1482,7 @@ export default async function plugin(bb: BbPluginApi) {
   /** Bumps lastSeenAt for hidden items still on the board; prunes ones gone 30+ days. */
   function reconcileHiddenItems(): void {
     if (hiddenItems.length === 0) return;
-    const canPrune = lanes.some((lane) => {
-      const result = results[lane.id];
-      return result !== undefined && result.error === "" && result.fetchedAt !== "";
-    });
+    const canPrune = lanes.some((lane) => laneReadFully(lane, results[lane.id]));
     const { entries, touched, pruned } = reconcileHidden(hiddenItems, allItems(), new Date(), canPrune);
     if (touched.length === 0 && pruned.length === 0) return;
     try {
@@ -1689,7 +1728,7 @@ export default async function plugin(bb: BbPluginApi) {
   async function pruneReviews(): Promise<void> {
     const entries = Object.entries(reviews);
     if (entries.length === 0) return;
-    const keep: Reviews = {};
+    const pruned: string[] = [];
     await Promise.all(
       entries.map(async ([key, review]) => {
         try {
@@ -1697,15 +1736,24 @@ export default async function plugin(bb: BbPluginApi) {
             archivedAt?: number | null;
             deletedAt?: number | null;
           };
-          if (thread.archivedAt == null && thread.deletedAt == null) keep[key] = review;
+          if (thread.archivedAt != null || thread.deletedAt != null) pruned.push(key);
         } catch (error) {
           // Unknown thread → gone. Anything else (transient) keeps the link.
-          if (!/not.?found|404/i.test(String(error))) keep[key] = review;
+          if (/not.?found|404/i.test(String(error))) pruned.push(key);
         }
       }),
     );
-    if (Object.keys(keep).length === entries.length) return;
-    reviews = keep;
+    // `reviews` may have changed during the reads: drop only links that still point at the dead thread.
+    const checked = new Map(entries);
+    const next = { ...reviews };
+    let removed = false;
+    for (const key of pruned) {
+      if (next[key]?.threadId !== checked.get(key)?.threadId) continue;
+      delete next[key];
+      removed = true;
+    }
+    if (!removed) return;
+    reviews = next;
     await bb.storage.kv.set("reviews", reviews);
     publish();
   }
@@ -1992,16 +2040,35 @@ export default async function plugin(bb: BbPluginApi) {
     return { enabled: slackEnabled(), error: slackEnabled() ? slackError : "", sweptAt: slackSweptAt, items, none };
   }
 
-  function slackSleep(ms: number): Promise<void> {
+  /** Sleeps until `ms` passed, the plugin shut down, or `signal` (a service's stop signal) aborted. */
+  function slackSleep(ms: number, signal?: AbortSignal): Promise<void> {
+    const stop = signal === undefined ? controller.signal : AbortSignal.any([controller.signal, signal]);
     return new Promise((resolve) => {
-      if (ms <= 0 || controller.signal.aborted) return resolve();
+      if (ms <= 0 || stop.aborted) return resolve();
       const done = () => {
         clearTimeout(timer);
-        controller.signal.removeEventListener("abort", done);
+        stop.removeEventListener("abort", done);
         resolve();
       };
       const timer = setTimeout(done, ms);
-      controller.signal.addEventListener("abort", done, { once: true });
+      stop.addEventListener("abort", done, { once: true });
+    });
+  }
+
+  /**
+   * Waits for a service's work, but returns as soon as the service is asked to stop: bb gives
+   * a service 5 seconds to stop, and a refresh or sweep can run far longer. The work itself
+   * is aborted and awaited by `onDispose`.
+   */
+  function untilStopped(work: Promise<unknown>, signal: AbortSignal): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const stop = () => resolve();
+      if (signal.aborted) {
+        work.catch(() => undefined);
+        return resolve();
+      }
+      signal.addEventListener("abort", stop, { once: true });
+      work.then(() => resolve(), reject).finally(() => signal.removeEventListener("abort", stop));
     });
   }
 
@@ -2025,10 +2092,16 @@ export default async function plugin(bb: BbPluginApi) {
     await slackSleep(startAt - Date.now());
     if (controller.signal.aborted) throw new ToolAborted("Slack");
     try {
-      return await mcpTool(config.slackMcpUrl, await slackTokenValue(false), name, args, controller.signal);
+      try {
+        return await mcpTool(config.slackMcpUrl, await slackTokenValue(false), name, args, controller.signal);
+      } catch (error) {
+        if (!(error instanceof SlackAuthError)) throw error;
+        return await mcpTool(config.slackMcpUrl, await slackTokenValue(true), name, args, controller.signal);
+      }
     } catch (error) {
-      if (!(error instanceof SlackAuthError)) throw error;
-      return mcpTool(config.slackMcpUrl, await slackTokenValue(true), name, args, controller.signal);
+      // Shutdown cancels the call; report it as a cancellation, not as a Slack failure.
+      if (controller.signal.aborted) throw new ToolAborted("Slack");
+      throw error;
     }
   }
 
@@ -2114,6 +2187,8 @@ export default async function plugin(bb: BbPluginApi) {
         });
         for (const thread of stale) summaryError = failures.get(thread) ?? summaryError;
       }
+      // A shutdown mid-check must not store a half-read result as this item's context.
+      if (disposed || controller.signal.aborted) throw new ToolAborted("Slack");
       saveSlackContext(item.key, { ...context, summaryError, updatedAt: gained ? new Date().toISOString() : context.updatedAt });
     });
   }
@@ -2215,10 +2290,12 @@ export default async function plugin(bb: BbPluginApi) {
   bb.background.service("slack-context", {
     async start(signal) {
       // Let the board load first; Slack is never on the critical path.
-      await slackSleep(60_000);
+      await slackSleep(60_000, signal);
       while (!signal.aborted && !disposed) {
-        await sweepSlack().catch((error: unknown) => bb.log.warn(`slack sweep failed: ${String(error)}`));
+        await untilStopped(sweepSlack().catch((error: unknown) => bb.log.warn(`slack sweep failed: ${String(error)}`)), signal);
+        if (signal.aborted || disposed) return;
         await new Promise<void>((resolve) => {
+          if (signal.aborted || disposed) return resolve();
           const finish = () => {
             clearTimeout(timer);
             signal.removeEventListener("abort", finish);
@@ -2314,12 +2391,14 @@ export default async function plugin(bb: BbPluginApi) {
       const maxAge = hosts().delta !== null ? 7 * 24 * 3_600_000 : 24 * 3_600_000;
       const stale = labelRepo() !== "" && (labelIndex === null || Date.now() - Date.parse(labelIndex.at) > maxAge);
       if (stale) void buildLabelIndex();
-      await refreshAll();
+      await untilStopped(refreshAll(), signal);
+      if (signal.aborted || disposed) return;
       void pruneReviews()
         .then(backfillReviewSection)
         .catch((error) => bb.log.warn(`review prune/backfill failed: ${String(error)}`));
       while (!signal.aborted && !disposed) {
         await new Promise<void>((resolve) => {
+          if (signal.aborted || disposed) return resolve();
           const finish = () => {
             clearTimeout(timer);
             signal.removeEventListener("abort", finish);
@@ -2331,7 +2410,8 @@ export default async function plugin(bb: BbPluginApi) {
           signal.addEventListener("abort", finish, { once: true });
         });
         if (signal.aborted || disposed) return;
-        await refreshAll();
+        await untilStopped(refreshAll(), signal);
+        if (signal.aborted || disposed) return;
         void pruneReviews().catch((error) => bb.log.warn(`review prune failed: ${String(error)}`));
       }
     },
@@ -2629,10 +2709,11 @@ export default async function plugin(bb: BbPluginApi) {
             };
           }
           case "slack": {
-            const state = slackState();
-            if (!state.enabled) return { exitCode: 0, stdout: "Slack context is off (set the Slack endpoint and token command in Radar settings)." };
+            if (!slackEnabled()) return { exitCode: 0, stdout: "Slack context is off (set the Slack endpoint and token command in Radar settings)." };
             const positional = rest.filter((arg) => !arg.startsWith("--"));
+            // Refresh before reading the state: on a cold start the board is still empty.
             if (fetchedAt === "") await refreshAll();
+            const state = slackState();
             const keys = positional[0] !== undefined ? [cliItemKey(positional[0], slackCandidates())] : Object.keys(state.items);
             const views = keys.map((key) => slackContextView(key));
             if (json) return { exitCode: 0, stdout: JSON.stringify(positional[0] !== undefined ? views[0] : { enabled: state.enabled, error: state.error, sweptAt: state.sweptAt, items: views }) };

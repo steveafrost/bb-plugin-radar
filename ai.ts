@@ -121,6 +121,8 @@ async function completeFallback(
       }),
     });
   } catch {
+    // The caller cancelled (plugin shutdown): not a timeout and not an unreachable endpoint.
+    if (signal.aborted) throw new Error("The AI request was cancelled.");
     throw new Error(timeout.aborted ? "The AI request timed out." : "The AI fallback endpoint could not be reached.");
   }
   if (!response.ok) {

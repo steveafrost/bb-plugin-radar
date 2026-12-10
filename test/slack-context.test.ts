@@ -248,6 +248,28 @@ describe("Tool Gateway transport", () => {
   });
 });
 
+describe("Tool Gateway cancellation", () => {
+  it("reports an abort while the body is read as a cancellation", async () => {
+    const controller = new AbortController();
+    const fetchImpl = (async () => ({
+      status: 200, ok: true, headers: new Headers({ "content-type": "application/json" }),
+      text: async () => {
+        controller.abort();
+        throw new DOMException("This operation was aborted", "AbortError");
+      },
+    })) as unknown as typeof fetch;
+    await expect(mcpTool("https://g/mcp", "t", "x", {}, controller.signal, fetchImpl)).rejects.toThrow("cancelled");
+  });
+
+  it("reports a body that fails to arrive as unreachable", async () => {
+    const fetchImpl = (async () => ({
+      status: 200, ok: true, headers: new Headers(),
+      text: async () => { throw new TypeError("terminated"); },
+    })) as unknown as typeof fetch;
+    await expect(mcpTool("https://g/mcp", "t", "x", {}, new AbortController().signal, fetchImpl)).rejects.toThrow("could not be reached");
+  });
+});
+
 describe("itemPaths", () => {
   const meteorite = { gitstreamWebUrl: "https://meteorite.example.dev", gitstreamRepo: "acme/mono" };
   it("adds a Delta PR's Meteorite and GitHub URLs", () => {

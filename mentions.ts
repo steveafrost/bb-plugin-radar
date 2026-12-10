@@ -32,6 +32,9 @@ const comment = body.extend({ id });
 const thread = z.object({ id, unread: z.boolean().optional(), subject: z.object({ url: z.string().nullable() }) });
 type Thread = z.infer<typeof thread>;
 const LIMIT = 1000;
+// GitHub caps /notifications at 50 per page (other list endpoints allow 100). Notifications come
+// newest first, so a long history is read up to LIMIT rows; an older thread is "unknown".
+const NOTIFICATION_PAGE_SIZE = 50;
 const SCAN_CONCURRENCY = 4;
 
 async function mapLimit<T, R>(values: readonly T[], limit: number, work: (value: T) => Promise<R>): Promise<R[]> {
@@ -81,18 +84,39 @@ export class MentionTracker {
     return true;
   }
 
-  private async pages(path: string): Promise<unknown[]> {
+  /**
+   * Binds the persisted state before the first reconcile (which needs the login from the
+   * network), so a restart keeps acknowledged mentions acknowledged. `currentKeys` is what the
+   * lanes show from the results cache. Only an unambiguous account is bound: the one stored for
+   * `login`, else the only account of this scope.
+   */
+  hydrate(currentKeys: Iterable<string>, login = ""): void {
+    const accounts = Object.values(this.state.accounts).filter(account => account.scope === this.scope);
+    const account = login !== ""
+      ? accounts.find(candidate => candidate.login === login.toLowerCase())
+      : accounts.length === 1 ? accounts[0] : undefined;
+    if (account === undefined) return;
+    this.account = account;
+    this.current = new Set(currentKeys);
+  }
+
+  /**
+   * `pageSize` must not exceed the endpoint's own cap, or a full page reads as the last one.
+   * `capped` returns the first `maxPages` pages instead of failing when there are more.
+   */
+  private async pages(path: string, pageSize = 100, maxPages = LIMIT / pageSize, capped = false): Promise<unknown[]> {
     if (this.api.getPages) {
       const rows = z.array(z.unknown()).max(LIMIT).parse(await this.api.getPages(path));
       return rows;
     }
     const rows: unknown[] = [];
-    for (let page = 1; page <= LIMIT / 100; page++) {
+    for (let page = 1; page <= maxPages; page++) {
       const batch = z.array(z.unknown()).max(100).parse(await this.api(
-        `${path}${path.includes("?") ? "&" : "?"}per_page=100&page=${page}`, "GET"));
+        `${path}${path.includes("?") ? "&" : "?"}per_page=${pageSize}&page=${page}`, "GET"));
       rows.push(...batch);
-      if (batch.length < 100) return rows;
+      if (batch.length < pageSize) return rows;
     }
+    if (capped) return rows;
     throw new Error(`Pagination limit exceeded: ${path}`);
   }
 
@@ -200,7 +224,7 @@ export class MentionTracker {
       let notifications: Thread[] = [];
       if (handled.length > 0) {
         try {
-          notifications = (await this.pages("/notifications?all=true")).map(row => thread.parse(row));
+          notifications = (await this.pages("/notifications?all=true", NOTIFICATION_PAGE_SIZE, LIMIT / NOTIFICATION_PAGE_SIZE, true)).map(row => thread.parse(row));
         } catch (error) {
           errors.push(`Notifications: ${String(error)}`);
         }

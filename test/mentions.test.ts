@@ -245,4 +245,77 @@ describe("mention candidates (audit)", () => {
     await f.tracker.reconcile([], "alice");
     expect(f.calls).toEqual([]);
   });
+
+  /** GitHub's /notifications: at most 50 rows a page whatever per_page asks for. */
+  function notificationsApi(total: number, target: number) {
+    const pages: number[] = [];
+    const api: MentionApi = async (path) => {
+      const u = new URL(path, "https://api.github.com");
+      if (u.pathname.endsWith("/issues/1")) return { body: "@alice hello" };
+      if (u.pathname !== "/notifications") return [];
+      const size = Math.min(Number(u.searchParams.get("per_page")), 50);
+      const page = Number(u.searchParams.get("page"));
+      pages.push(page);
+      return Array.from({ length: total }, (_, n) => ({
+        id: String(n), unread: false,
+        subject: { url: `https://api.github.com/repos/a/b/issues/${n === target ? 1 : 1000 + n}` },
+      })).slice((page - 1) * size, page * size);
+    };
+    return { api, pages };
+  }
+
+  it("reads past the first page of notifications, which GitHub caps at 50 rows", async () => {
+    // The item's read notification is row 70: on page 2 at GitHub's page size.
+    const { api, pages } = notificationsApi(120, 70);
+    const tracker = new MentionTracker(createMentionStore(), api);
+    const result = await tracker.reconcile([item], "alice");
+    expect(result.error).toBeNull();
+    expect(pages).toEqual([1, 2, 3]);
+    // Read on GitHub, so the mention needs no acknowledgement here.
+    expect(tracker.metadata(item.key)).toMatchObject({ generation: 1, acknowledged: 1, canAck: false });
+  });
+
+  it("reads a long notification history up to its cap without failing", async () => {
+    const { api, pages } = notificationsApi(1500, 70);
+    const tracker = new MentionTracker(createMentionStore(), api);
+    const result = await tracker.reconcile([item], "alice");
+    expect(result.error).toBeNull();
+    expect(pages).toHaveLength(20);
+    expect(tracker.metadata(item.key).acknowledged).toBe(1);
+  });
+
+  it("hydrate keeps an acknowledged mention acknowledged after a restart", async () => {
+    const f = fixture();
+    await f.refresh();
+    expect(f.tracker.acknowledge(item.key)).toBe(true);
+    // A new process: same stored state, no reconcile yet (the login is not known).
+    const restarted = new MentionTracker(mentionStoreSchema.parse(structuredClone(f.state)), f.api);
+    expect(restarted.metadata(item.key)).toMatchObject({ generation: 0, canAck: false });
+    restarted.hydrate([item.key]);
+    expect(restarted.metadata(item.key)).toMatchObject({ generation: 1, acknowledged: 1, canAck: false });
+  });
+
+  it("hydrate shows an unacknowledged cached mention as acknowledgeable, and only for current items", async () => {
+    const f = fixture();
+    await f.refresh();
+    const restarted = new MentionTracker(f.state, f.api);
+    restarted.hydrate([]);
+    expect(restarted.metadata(item.key)).toMatchObject({ generation: 1, canAck: false });
+    restarted.hydrate([item.key]);
+    expect(restarted.metadata(item.key).canAck).toBe(true);
+  });
+
+  it("hydrate binds no account when the stored ones are ambiguous or of another host", async () => {
+    const f = fixture();
+    await f.refresh();
+    f.state.accounts[JSON.stringify(["github.com", "bob"])] = { scope: "github.com", login: "bob", items: {}, error: null };
+    const ambiguous = new MentionTracker(f.state, f.api);
+    ambiguous.hydrate([item.key]);
+    expect(ambiguous.metadata(item.key).generation).toBe(0);
+    ambiguous.hydrate([item.key], "Alice");
+    expect(ambiguous.metadata(item.key).generation).toBe(1);
+    const other = new MentionTracker(f.state, f.api, "ghe.example.com");
+    other.hydrate([item.key]);
+    expect(other.metadata(item.key).generation).toBe(0);
+  });
 });

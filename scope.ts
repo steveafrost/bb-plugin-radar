@@ -183,6 +183,12 @@ const union = (list: string[], keys: string[]) => {
   return out;
 };
 
+/** Focused keys leave `hidden`; so does the area repo when an area is focused, or it would hide them all. */
+const unhideFocused = (hidden: string[], keys: string[]) => {
+  const next = without(hidden, keys);
+  return keys.some(isArea) && next.some(isAreaRepo) ? without(next, [areaRepo()]) : next;
+};
+
 /**
  * `focus` replaces the focus set; `add-focus` extends it; `hide` / `show` toggle
  * scopes; `clear` resets. `knownAreas` lets showing one area inside a hidden
@@ -193,9 +199,9 @@ export function applyScopeOp(filter: ScopeFilter, op: ScopeOp, keys: string[], k
     case "clear":
       return { focus: [], hidden: [] };
     case "focus":
-      return { focus: union([], keys), hidden: without(filter.hidden, keys) };
+      return { focus: union([], keys), hidden: unhideFocused(filter.hidden, keys) };
     case "add-focus":
-      return { focus: union(filter.focus, keys), hidden: without(filter.hidden, keys) };
+      return { focus: union(filter.focus, keys), hidden: unhideFocused(filter.hidden, keys) };
     case "hide":
       return { focus: without(filter.focus, keys), hidden: union(filter.hidden, keys) };
     case "show": {

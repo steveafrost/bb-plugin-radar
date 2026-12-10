@@ -81,6 +81,18 @@ describe("scope", () => {
     expect(visibleKeys(filter)).toEqual(["b1", "b2", "w1", "w2"]);
   });
 
+  it("focusing an area unhides its hidden area repo, or the board would be empty", () => {
+    const hidden = { focus: [], hidden: ["acme/monorepo", "acme/billing"] };
+    const focused = applyScopeOp(hidden, "focus", [FM]);
+    expect(focused).toEqual({ focus: [FM], hidden: ["acme/billing"] });
+    expect(visibleKeys(focused)).toEqual(["w1", "w2"]);
+    const added = applyScopeOp({ focus: ["acme/billing"], hidden: ["ACME/Monorepo"] }, "add-focus", [AW]);
+    expect(added).toEqual({ focus: ["acme/billing", AW], hidden: [] });
+    expect(visibleKeys(added)).toEqual(["b1", "b2", "w2"]);
+    // Focusing a repo leaves a hidden area repo alone.
+    expect(applyScopeOp(hidden, "focus", ["acme/billing"])).toEqual({ focus: ["acme/billing"], hidden: ["acme/monorepo"] });
+  });
+
   it("resolves typed scopes", () => {
     const known = ["acme/billing", "acme/monorepo", "acme/issues", FM, AW];
     expect(resolveScope("billing", known)).toBe("acme/billing");
