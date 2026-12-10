@@ -53,8 +53,8 @@ describe("audit: auto review", () => {
     const snap = await refresh();
     expect(spawns()).toHaveLength(1);
     const request = spawns()[0]!;
-    expect(request.projectId).toBe("proj_or");
-    expect(request.environment).toEqual({ type: "project-default" });
+    expect(request.projectId).toBe("proj_personal");
+    expect(request.environment).toEqual({ type: "host", workspace: { type: "personal" } });
     expect(request.title).toBe("Review o/r#3: Add widgets");
     expect(request.sectionId).toBe("sec_reviews");
     expect(request.pluginMetadata).toEqual({ itemKey: "github:o/r#3", url: "https://github.com/o/r/pull/3", action: "review", source: "github", auto: true });
@@ -275,16 +275,34 @@ describe("audit: auto review", () => {
     await harness.dispose();
   });
 
-  it("without a matching project it uses the personal project; with neither it skips and does not retry", async () => {
-    setState(search([]));
-    const personal = await start({}, [REVIEWS], { projects: [PERSONAL] });
-    await personal.refresh();
-    setState(search([node("x/y", 1)]));
-    await personal.refresh();
-    expect(personal.spawns()[0]).toEqual(expect.objectContaining({ projectId: "proj_personal", environment: { type: "host", workspace: { type: "personal" } } }));
-    // An unattended choice is not remembered as the repo's project.
-    expect(await personal.bb.storage.kv.get("reviewProjects")).toEqual({});
-    await personal.harness.dispose();
+  it("never uses the project matched or remembered for the repo: always the personal project and workspace", async () => {
+    setState(search([node("o/r", 1)]));
+    const { bb, harness, spawns, refresh } = await start({ reviewSkill: "code-review" }, [REVIEWS], { skills: ["code-review"] });
+    await refresh();
+    // A manual review remembers proj_or for o/r, on top of the git remote match.
+    await harness.callRpc("radar_review_start", {
+      key: "github:o/r#1",
+      request: { projectId: "proj_or", environment: { type: "project-default" }, input: [{ type: "text", text: "Review it", mentions: [] }] },
+    });
+    expect(await bb.storage.kv.get("reviewProjects")).toEqual({ "o/r": "proj_or" });
+    setState(search([node("o/r", 2), node("o/r", 1)]));
+    await refresh();
+    const auto = spawns().filter((request) => (request.pluginMetadata as { auto?: boolean }).auto === true);
+    expect(auto).toHaveLength(1);
+    expect(auto[0]!.projectId).toBe("proj_personal");
+    expect(auto[0]!.projectId).not.toBe("proj_or");
+    expect(auto[0]!.environment).toEqual({ type: "host", workspace: { type: "personal" } });
+    expect(JSON.stringify(auto[0])).not.toContain("project-default");
+    // The skill check reads the personal project, not the matched one.
+    const skillReads = harness.sdk.callsTo("skills.list").map((args) => (args[0] as { projectId: string }).projectId);
+    expect(skillReads[skillReads.length - 1]).toBe("proj_personal");
+    expect(auto[0]!.input![0]!.text).toMatch(/^\/code-review Review GitHub pull request o\/r#2\./);
+    // An unattended choice does not change the project remembered for the repo.
+    expect(await bb.storage.kv.get("reviewProjects")).toEqual({ "o/r": "proj_or" });
+    await harness.dispose();
+  });
+
+  it("without a personal project it skips and does not retry", async () => {
 
     setState(search([]));
     const none = await start({}, [REVIEWS], { projects: [] });
@@ -313,7 +331,9 @@ describe("audit: auto review", () => {
     setState({ ...search([node("o/r", 1)]), deltaItems: [deltaRow(6), deltaRow(5)] });
     await refresh();
     expect(spawns()).toHaveLength(1);
-    expect(spawns()[0]!.projectId).toBe("proj_mono");
+    // The Delta repo matches proj_mono, and the auto review still does not run there.
+    expect(spawns()[0]!.projectId).toBe("proj_personal");
+    expect(spawns()[0]!.environment).toEqual({ type: "host", workspace: { type: "personal" } });
     expect(spawns()[0]!.pluginMetadata).toEqual(expect.objectContaining({ itemKey: "delta:acme/mono#6", source: "delta", auto: true }));
     expect(spawns()[0]!.prompt).toContain("dt --host delta.example.com -R acme/mono pr view 6");
     await harness.dispose();

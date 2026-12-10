@@ -29,7 +29,7 @@ Your own open PRs also get **Rebase**. The row asks for a confirm, then rebases 
 
 - `radar-review` and `radar-triage` describe how to read the item on each host and how to report. They never post, approve or edit until you say so.
 - Radar can also invoke one installed skill, such as a code-review skill, in the opening message. Pick it per kind in settings.
-- **Auto Review** (off by default) starts that review thread by itself when a PR newly appears in a review-requested lane on GitHub or Delta. PRs already listed when you turn it on are never reviewed, drafts wait until they are ready, and at most 3 threads start per refresh. You can set the skills and the model (`provider/model`, optional reasoning level) the auto reviews use.
+- **Auto Review** (off by default) starts that review thread by itself when a PR newly appears in a review-requested lane on GitHub or Delta. PRs already listed when you turn it on are never reviewed, drafts wait until they are ready, and at most 3 threads start per refresh. An auto review always runs in BB's personal project with a personal workspace: the agent reads the PR with `gh` / `dt` and has no checkout. You can set the skills and the model (`provider/model`, optional reasoning level) the auto reviews use.
 
 ## Context from Slack
 

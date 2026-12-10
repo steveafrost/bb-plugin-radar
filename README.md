@@ -67,10 +67,13 @@ shows whatever is current.
     a full lane as others leave (last updated before the lane was recorded).
   - At most 3 threads start per refresh; the rest start on the next ones. A PR
     never gets a second thread, also after a plugin reload.
-  - The thread runs in the project matched to the repo, else in BB's personal
-    project ("Don't work in a project"). With neither, the PR is skipped.
+  - The thread always runs in BB's personal project with a personal workspace
+    ("Don't work in a project"), never in the project matched to the repo. The
+    agent reads the PR with `gh` / `dt` and has no checkout, so no worktree is
+    prepared. Without a personal project, the PR is skipped. The manual Review
+    action is not changed: it still uses the project you pick in the composer.
   - `autoReviewSkills`: comma-separated installed skill names; empty uses
-    `reviewSkill`. The first one installed for the project is invoked in the
+    `reviewSkill`. The first one installed for the personal project is invoked in the
     opening message, the others are named in the prompt for the agent to load.
   - `autoReviewModel`: `provider/model`, optionally followed by a space and a
     reasoning level, for example `pi/anthropic/claude-fable-5-2 medium`. The

@@ -478,13 +478,13 @@ export default async function plugin(bb: BbPluginApi) {
       type: "boolean",
       label: "Auto review · Start a review thread when a PR newly appears in a review-requested lane",
       description:
-        "Off by default. Applies to GitHub and Delta PRs in lanes whose query has review-requested:, user-review-requested: or team-review-requested:. PRs already listed when you turn it on are never reviewed; drafts wait until they are ready. At most 3 threads start per refresh.",
+        "Off by default. Applies to GitHub and Delta PRs in lanes whose query has review-requested:, user-review-requested: or team-review-requested:. PRs already listed when you turn it on are never reviewed; drafts wait until they are ready. At most 3 threads start per refresh. The thread always runs in BB's personal project with a personal workspace: the agent reads the PR with gh / dt and has no checkout.",
       default: false,
     },
     autoReviewSkills: {
       type: "string",
       label: "Auto review · Skills, comma-separated installed skill names (empty = the GitHub / Delta review skill)",
-      description: "The first skill installed for the project is invoked in the opening message; the others are named in the prompt for the agent to load.",
+      description: "The first skill installed for BB's personal project is invoked in the opening message; the others are named in the prompt for the agent to load.",
       default: "",
     },
     autoReviewModel: {
@@ -1810,14 +1810,13 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   /**
-   * Where an unattended review runs: the project matched to the repo (as the composer is
-   * seeded), else BB's personal project with a personal workspace: what the composer submits
-   * for "Don't work in a project". The review reads the PR through gh / dt, so it needs no
-   * checkout. Null when neither exists.
+   * Where an unattended review runs: always BB's personal project with a personal workspace,
+   * what the composer submits for "Don't work in a project". Never the project matched to the
+   * repo: its default environment can be a git worktree, and an unattended review must not
+   * prepare one per PR. The agent reads the PR with gh / dt and has no checkout. Null when
+   * there is no personal project.
    */
-  async function autoReviewTarget(repo: string): Promise<{ projectId: string; environment: Record<string, unknown> } | null> {
-    const matched = await defaultProjectFor(repo);
-    if (matched !== null) return { projectId: matched, environment: { type: "project-default" } };
+  async function autoReviewTarget(): Promise<{ projectId: string; environment: Record<string, unknown> } | null> {
     const projects = await bb.sdk.projects.list({ includePersonal: true });
     const list = Array.isArray(projects) ? projects : ((projects as { projects?: unknown[] }).projects ?? []);
     const personal = (list as { id: string; kind?: string }[]).find((project) => project.kind === "personal");
@@ -1885,9 +1884,9 @@ export default async function plugin(bb: BbPluginApi) {
       setAutoSeen([key], "seen");
       if (reviews[item.key] !== undefined) continue;
       try {
-        const target = await autoReviewTarget(item.repo);
+        const target = await autoReviewTarget();
         if (target === null) {
-          bb.log.warn(`auto review skipped ${item.key}: no bb project matches ${item.repo} and there is no personal project; it will not be retried`);
+          bb.log.warn(`auto review skipped ${item.key}: bb has no personal project to run it in; it will not be retried`);
           continue;
         }
         // Turned off while the project was resolved: no spawn.
