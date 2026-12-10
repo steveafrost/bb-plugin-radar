@@ -12,6 +12,10 @@ Notable changes to Radar, newest first. Source releases are tagged `vX.Y.Z`.
 - `autoReviewSkills` sets the skills auto reviews use (comma-separated; empty = `reviewSkill`). `autoReviewModel` sets the model as `provider/model` with an optional reasoning level (empty = BB default); a malformed value is logged and ignored.
 - A failed auto spawn does not fail the lane refresh. Radar tries it once more on the next refresh, on the BB default model, then drops it.
 
+### Fixed
+
+- A plugin update, reload or source switch could leave Radar **degraded** (`service slack-context did not stop`), with the panel and `bb radar` gone until BB restarted. The `slack-context` and `poll` background services kept waiting after BB aborted them: the start delay and a running sweep or refresh did not watch the service signal, and the wait between runs missed an abort that came first. Both services now return at once on abort, and unload waits at most 3 seconds for a running refresh or sweep. The fault is also in 0.5.7 and earlier, so an update from those versions can still hit it once.
+
 ## 0.5.7 (2026-12-02)
 
 ### Changed

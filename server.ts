@@ -77,6 +77,7 @@ import {
   type AutoReviewModel,
   type AutoSeenStatus,
 } from "./auto-review";
+import { abortableSleep, settledOrAborted } from "./service-wait";
 import { enabledSources } from "./lanes";
 import { slackBoardState } from "./slack-row";
 import { hosts, hostsSchema, readHosts, setHosts } from "./hosts";
@@ -187,6 +188,8 @@ const SEEN_CARRY_FACTOR = 4;
 const MAX_DESCRIPTION = 600;
 /** A lane's Auto Review baseline sits this far before its fetch, so a review requested during the fetch still counts as new. */
 const AUTO_BASELINE_SLACK_MS = 5 * 60_000;
+/** How long unload waits for a running refresh or Slack sweep to end after the abort. */
+const DISPOSE_WAIT_MS = 3_000;
 const DESCRIPTION_TOO_LONG = `Keep the description under ${MAX_DESCRIPTION} characters.`;
 
 /** The bb server may start with a GUI-app PATH; add the usual dev toolchain dirs. */
@@ -2288,23 +2291,6 @@ export default async function plugin(bb: BbPluginApi) {
     });
   }
 
-  /**
-   * Waits for a service's work, but returns as soon as the service is asked to stop: bb gives
-   * a service 5 seconds to stop, and a refresh or sweep can run far longer. The work itself
-   * is aborted and awaited by `onDispose`.
-   */
-  function untilStopped(work: Promise<unknown>, signal: AbortSignal): Promise<void> {
-    return new Promise((resolve, reject) => {
-      const stop = () => resolve();
-      if (signal.aborted) {
-        work.catch(() => undefined);
-        return resolve();
-      }
-      signal.addEventListener("abort", stop, { once: true });
-      work.then(() => resolve(), reject).finally(() => signal.removeEventListener("abort", stop));
-    });
-  }
-
   async function slackTokenValue(force: boolean): Promise<string> {
     if (!force && slackToken !== null && Date.now() - slackToken.at < SLACK_TOKEN_TTL_MS) return slackToken.value;
     const [bin, ...args] = config.slackTokenCommand.split(/\s+/);
@@ -2521,23 +2507,16 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   bb.background.service("slack-context", {
+    // Every wait here ends on abort: bb gives start() a few seconds to return when the plugin is
+    // updated or reloaded, and a service that is still waiting leaves Radar degraded.
     async start(signal) {
       // Let the board load first; Slack is never on the critical path.
       await slackSleep(60_000, signal);
       while (!signal.aborted && !disposed) {
-        await untilStopped(sweepSlack().catch((error: unknown) => bb.log.warn(`slack sweep failed: ${String(error)}`)), signal);
-        if (signal.aborted || disposed) return;
-        await new Promise<void>((resolve) => {
-          if (signal.aborted || disposed) return resolve();
-          const finish = () => {
-            clearTimeout(timer);
-            signal.removeEventListener("abort", finish);
-            if (wakeSlack === finish) wakeSlack = undefined;
-            resolve();
-          };
-          const timer = setTimeout(finish, config.slackSweepMinutes * 60_000);
-          wakeSlack = finish;
-          signal.addEventListener("abort", finish, { once: true });
+        // A sweep in progress ends by itself: dispose aborts its sleeps, fetches and child processes.
+        await settledOrAborted(signal, sweepSlack()).catch((error: unknown) => bb.log.warn(`slack sweep failed: ${String(error)}`));
+        await abortableSleep(signal, config.slackSweepMinutes * 60_000, (wake) => {
+          wakeSlack = wake;
         });
       }
     },
@@ -2630,30 +2609,22 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   bb.background.service("poll", {
+    // As for slack-context: no wait here outlives the abort.
     async start(signal) {
       const maxAge = hosts().delta !== null ? 7 * 24 * 3_600_000 : 24 * 3_600_000;
       const stale = labelRepo() !== "" && (labelIndex === null || Date.now() - Date.parse(labelIndex.at) > maxAge);
       if (stale) void buildLabelIndex();
-      await untilStopped(refreshAll(), signal);
+      await settledOrAborted(signal, refreshAll());
       if (signal.aborted || disposed) return;
       void pruneReviews()
         .then(backfillReviewSection)
         .catch((error) => bb.log.warn(`review prune/backfill failed: ${String(error)}`));
       while (!signal.aborted && !disposed) {
-        await new Promise<void>((resolve) => {
-          if (signal.aborted || disposed) return resolve();
-          const finish = () => {
-            clearTimeout(timer);
-            signal.removeEventListener("abort", finish);
-            if (wakeSleep === finish) wakeSleep = undefined;
-            resolve();
-          };
-          const timer = setTimeout(finish, config.refreshSeconds * 1000);
-          wakeSleep = finish;
-          signal.addEventListener("abort", finish, { once: true });
+        await abortableSleep(signal, config.refreshSeconds * 1000, (wake) => {
+          wakeSleep = wake;
         });
         if (signal.aborted || disposed) return;
-        await untilStopped(refreshAll(), signal);
+        await settledOrAborted(signal, refreshAll());
         if (signal.aborted || disposed) return;
         void pruneReviews().catch((error) => bb.log.warn(`review prune failed: ${String(error)}`));
       }
@@ -3031,7 +3002,15 @@ export default async function plugin(bb: BbPluginApi) {
     wakeSleep?.();
     wakeSlack?.();
     if (publishTimer !== undefined) clearTimeout(publishTimer);
-    await inFlight?.catch(() => undefined);
-    await slackSweep?.catch(() => undefined);
+    // The abort above ends the tools and fetches of a running refresh or sweep. The wait is
+    // capped all the same, so that nothing in them can hold the unload.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      Promise.allSettled([inFlight, slackSweep]),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, DISPOSE_WAIT_MS);
+      }),
+    ]);
+    clearTimeout(timer);
   });
 }
