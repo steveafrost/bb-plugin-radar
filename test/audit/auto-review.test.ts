@@ -1,0 +1,339 @@
+// Auto Review against the fake host: what is spawned, how often, and what the row shows.
+import { join } from "node:path";
+import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import { describe, expect, it } from "vitest";
+import { boot, deltaRow, node, setState } from "./harness";
+
+const here = new URL("./", import.meta.url).pathname;
+const lane = (id: string, query: string, extra: Record<string, unknown> = {}) => ({ id, title: id, sources: ["github"], query, category: "reviews", ...extra });
+const REVIEWS = lane("rev", "is:open is:pr review-requested:@me");
+const PROJECT = { id: "proj_or", kind: "standard", gitRemoteUrl: "https://github.com/o/r.git" };
+const PERSONAL = { id: "proj_personal", kind: "personal", gitRemoteUrl: null };
+
+type SpawnArgs = {
+  projectId: string; environment: unknown; title: string; sectionId?: string; prompt?: string;
+  input?: { type: string; text: string; mentions?: { resource: { name: string } }[] }[];
+  pluginMetadata: Record<string, unknown>; providerId?: string; model?: string; reasoningLevel?: string; executionInputSources?: unknown;
+};
+
+async function start(settings: Record<string, unknown>, lanes: unknown[], options: { projects?: unknown[]; skills?: string[]; spawn?: (n: number) => unknown } = {}) {
+  let spawned = 0;
+  const projects = options.projects ?? [PROJECT, PERSONAL];
+  const host = createFakePluginHost({
+    pluginId: "radar",
+    settings: { ghPath: join(here, "gh"), dtPath: join(here, "dt"), autoReview: true, ...settings } as never,
+    sdk: {
+      projects: { list: (args?: { includePersonal?: boolean }) => projects.filter((project) => args?.includePersonal === true || (project as { kind: string }).kind !== "personal") },
+      threadSections: { list: () => [{ id: "sec_reviews", name: "Reviews" }] },
+      skills: { list: () => ({ skills: (options.skills ?? []).map((name) => ({ name })) }) },
+      threads: {
+        spawn: () => {
+          spawned++;
+          return options.spawn !== undefined ? options.spawn(spawned) : { id: `thr_${spawned}` };
+        },
+      },
+    } as never,
+  });
+  const booted = await boot({}, lanes, { host });
+  const spawns = () => booted.harness.sdk.callsTo("threads.spawn").map((args) => args[0] as SpawnArgs);
+  const refresh = () => booted.harness.callRpc("radar_refresh", null) as Promise<{ reviews: Record<string, { threadId: string }>; autoReview: boolean; results: Record<string, { error: string; items: { key: string }[] }> }>;
+  return { ...booted, spawns, refresh };
+}
+const search = (nodes: unknown[], match = "review-requested") => ({ searches: [{ match, nodes }] });
+
+describe("audit: auto review", () => {
+  it("never reviews the backlog, starts one thread for a PR that appears later, and links it to the row", async () => {
+    setState(search([node("o/r", 1), node("o/r", 2)]));
+    const { harness, spawns, refresh } = await start({}, [REVIEWS]);
+    await refresh();
+    await refresh();
+    expect(spawns()).toHaveLength(0);
+
+    setState(search([node("o/r", 3, { title: "Add widgets" }), node("o/r", 1), node("o/r", 2)]));
+    const snap = await refresh();
+    expect(spawns()).toHaveLength(1);
+    const request = spawns()[0]!;
+    expect(request.projectId).toBe("proj_or");
+    expect(request.environment).toEqual({ type: "project-default" });
+    expect(request.title).toBe("Review o/r#3: Add widgets");
+    expect(request.sectionId).toBe("sec_reviews");
+    expect(request.pluginMetadata).toEqual({ itemKey: "github:o/r#3", url: "https://github.com/o/r/pull/3", action: "review", source: "github", auto: true });
+    expect(request.prompt).toMatch(/^Review GitHub pull request o\/r#3\./);
+    expect(request.prompt).toContain("Do not post comments, approve, or request changes until I say so.");
+    expect(request.providerId).toBeUndefined();
+    expect(request.executionInputSources).toBeUndefined();
+    // The row reads `reviews`, as for a manual review; the snapshot says Auto Review is on.
+    expect(snap.reviews["github:o/r#3"]).toEqual(expect.objectContaining({ threadId: "thr_1" }));
+    expect(snap.autoReview).toBe(true);
+
+    await refresh();
+    await refresh();
+    expect(spawns()).toHaveLength(1);
+    expect((await harness.runCli(["status"])).stdout).toContain("auto review: ON for rev");
+    await harness.dispose();
+  });
+
+  it("does not start a second thread after a plugin reload, nor review what was listed before it", async () => {
+    setState(search([node("o/r", 1)]));
+    const first = await start({}, [REVIEWS]);
+    await first.refresh();
+    setState(search([node("o/r", 2), node("o/r", 1)]));
+    await first.refresh();
+    expect(first.spawns()).toHaveLength(1);
+    // Even with the row's thread link gone (the thread was archived), the key stays handled.
+    await first.bb.storage.kv.delete("reviews");
+    const { default: plugin } = await import("../../server");
+    const next = await first.harness.reload(plugin);
+    await next.harness.callRpc("radar_refresh", null);
+    await next.harness.callRpc("radar_refresh", null);
+    // The reloaded host records its own calls: none, where a second thread would be one.
+    expect(next.harness.sdk.callsTo("threads.spawn")).toHaveLength(0);
+    // The stored state survives: a PR that appears after the reload is reviewed without a new baseline.
+    setState(search([node("o/r", 3), node("o/r", 2), node("o/r", 1)]));
+    await next.harness.callRpc("radar_refresh", null);
+    expect(next.harness.sdk.callsTo("threads.spawn").map((args) => (args[0] as SpawnArgs).pluginMetadata.itemKey)).toEqual(["github:o/r#3"]);
+    await next.harness.dispose();
+  });
+
+  it("starts one thread when two lanes hold the same PR and both refresh at once", async () => {
+    const lanes = [REVIEWS, lane("team", "is:open is:pr team-review-requested:acme/pay")];
+    setState({ searches: [] });
+    const { harness, spawns, refresh } = await start({}, lanes);
+    await refresh();
+    setState({ searches: [{ match: "team-review-requested", nodes: [node("o/r", 7)] }, { match: "review-requested:@me", nodes: [node("o/r", 7)] }] });
+    await Promise.all([
+      harness.callRpc("radar_refresh", { laneId: "rev" }),
+      harness.callRpc("radar_refresh", { laneId: "team" }),
+      harness.callRpc("radar_refresh", null),
+    ]);
+    await refresh();
+    expect(spawns().map((request) => request.pluginMetadata.itemKey)).toEqual(["github:o/r#7"]);
+    await harness.dispose();
+  });
+
+  it("starts at most 3 per refresh; the rest start on the next one", async () => {
+    setState(search([]));
+    const { harness, spawns, refresh } = await start({}, [REVIEWS]);
+    await refresh();
+    setState(search([1, 2, 3, 4, 5].map((n) => node("o/r", n))));
+    await refresh();
+    expect(spawns()).toHaveLength(3);
+    await refresh();
+    expect(spawns()).toHaveLength(5);
+    await refresh();
+    expect(spawns()).toHaveLength(5);
+    expect(new Set(spawns().map((request) => request.pluginMetadata.itemKey)).size).toBe(5);
+    await harness.dispose();
+  });
+
+  it("skips reviewed-by lanes, drafts (until ready), issues and hidden items", async () => {
+    const lanes = [REVIEWS, lane("done", "is:open is:pr reviewed-by:@me")];
+    setState({ searches: [] });
+    const { harness, spawns, refresh } = await start({}, lanes);
+    await refresh();
+    setState({ searches: [
+      { match: "reviewed-by", nodes: [node("o/r", 20)] },
+      { match: "review-requested", nodes: [node("o/r", 21, { isDraft: true }), node("o/r", 22, { __typename: "Issue" }), node("o/r", 23)] },
+    ] });
+    await harness.callRpc("radar_refresh", { laneId: "done" });
+    await harness.callRpc("radar_hide_item", { key: "github:o/r#20" }).catch(() => undefined);
+    // Hide #23 before Auto Review sees it: the lane is refreshed without a cycle by pausing the setting.
+    await harness.setSettings({ autoReview: false });
+    await refresh();
+    await harness.callRpc("radar_hide_item", { key: "github:o/r#23" });
+    await harness.setSettings({ autoReview: true });
+    await refresh(); // re-baseline: everything listed is recorded
+    expect(spawns()).toHaveLength(0);
+    setState({ searches: [{ match: "review-requested", nodes: [node("o/r", 24, { isDraft: true }), node("o/r", 25)] }] });
+    await refresh();
+    expect(spawns().map((request) => request.pluginMetadata.itemKey)).toEqual(["github:o/r#25"]);
+    // The draft becomes ready: now it is reviewed.
+    setState({ searches: [{ match: "review-requested", nodes: [node("o/r", 24), node("o/r", 25)] }] });
+    await refresh();
+    expect(spawns().map((request) => request.pluginMetadata.itemKey)).toEqual(["github:o/r#25", "github:o/r#24"]);
+    await harness.dispose();
+  });
+
+  it("does not review a hidden PR, also after it is unhidden", async () => {
+    setState(search([node("o/r", 1)]));
+    const { harness, spawns, refresh } = await start({}, [REVIEWS]);
+    await refresh();
+    await harness.callRpc("radar_hide_item", { key: "github:o/r#1" });
+    // The hidden PR was on the baseline; it stays handled after it is unhidden.
+    setState(search([node("o/r", 1), node("o/r", 2)]));
+    await refresh();
+    expect(spawns().map((request) => request.pluginMetadata.itemKey)).toEqual(["github:o/r#2"]);
+    await harness.callRpc("radar_unhide_item", { key: "github:o/r#1" });
+    await refresh();
+    expect(spawns()).toHaveLength(1);
+    await harness.dispose();
+  });
+
+  it("turning it off stops spawns at once; turning it on records the board again", async () => {
+    setState(search([node("o/r", 1)]));
+    const { harness, spawns, refresh } = await start({}, [REVIEWS]);
+    await refresh();
+    await harness.setSettings({ autoReview: false });
+    setState(search([node("o/r", 2), node("o/r", 1)]));
+    const off = await refresh();
+    expect(off.autoReview).toBe(false);
+    expect(spawns()).toHaveLength(0);
+    // #2 arrived while it was off: it is backlog now.
+    await harness.setSettings({ autoReview: true });
+    await refresh();
+    await refresh();
+    expect(spawns()).toHaveLength(0);
+    setState(search([node("o/r", 3), node("o/r", 2), node("o/r", 1)]));
+    await refresh();
+    expect(spawns().map((request) => request.pluginMetadata.itemKey)).toEqual(["github:o/r#3"]);
+    await harness.dispose();
+  });
+
+  it("stops a running cycle before its next spawn when turned off", async () => {
+    setState(search([]));
+    let harnessRef: { setSettings(values: Record<string, unknown>): Promise<void> } | undefined;
+    const { harness, spawns, refresh } = await start({}, [REVIEWS], {
+      spawn: async (n) => {
+        await harnessRef!.setSettings({ autoReview: false });
+        return { id: `thr_${n}` };
+      },
+    });
+    harnessRef = harness as never;
+    await refresh();
+    setState(search([node("o/r", 1), node("o/r", 2), node("o/r", 3)]));
+    await refresh();
+    expect(spawns()).toHaveLength(1);
+    await harness.dispose();
+  });
+
+  it("a failed spawn does not fail the refresh, is retried once on the BB default model, then dropped", async () => {
+    setState(search([]));
+    const { harness, spawns, refresh } = await start({ autoReviewModel: "pi/anthropic/claude-fable-5-2 medium" }, [REVIEWS], {
+      spawn: () => {
+        throw new Error("provider unavailable");
+      },
+    });
+    await refresh();
+    setState(search([node("o/r", 1)]));
+    const snap = await refresh();
+    expect(snap.results.rev!.error).toBe("");
+    expect(snap.results.rev!.items.map((item) => item.key)).toEqual(["github:o/r#1"]);
+    expect(snap.reviews["github:o/r#1"]).toBeUndefined();
+    expect(spawns()).toHaveLength(1);
+    expect(spawns()[0]).toEqual(expect.objectContaining({
+      providerId: "pi", model: "anthropic/claude-fable-5-2", reasoningLevel: "medium",
+      executionInputSources: { providerId: "explicit", model: "explicit", reasoningLevel: "explicit" },
+    }));
+    await refresh();
+    expect(spawns()).toHaveLength(2);
+    expect(spawns()[1]!.providerId).toBeUndefined();
+    expect(spawns()[1]!.executionInputSources).toBeUndefined();
+    await refresh();
+    await refresh();
+    expect(spawns()).toHaveLength(2);
+    await harness.dispose();
+  });
+
+  it("a malformed model falls back to the BB default and the review still starts", async () => {
+    setState(search([]));
+    const { harness, spawns, refresh } = await start({ autoReviewModel: "just-a-model" }, [REVIEWS]);
+    await refresh();
+    setState(search([node("o/r", 1)]));
+    await refresh();
+    expect(spawns()).toHaveLength(1);
+    expect(spawns()[0]!.providerId).toBeUndefined();
+    expect(spawns()[0]!.model).toBeUndefined();
+    await harness.dispose();
+  });
+
+  it("sends the first installed skill as the mention and names the others in the prompt", async () => {
+    setState(search([]));
+    const { harness, spawns, refresh } = await start(
+      { autoReviewSkills: "not-installed, code-review, /security-review", reviewSkill: "ignored-when-list-set" },
+      [REVIEWS],
+      { skills: ["code-review", "security-review", "ignored-when-list-set"] },
+    );
+    await refresh();
+    setState(search([node("o/r", 1)]));
+    await refresh();
+    const request = spawns()[0]!;
+    expect(request.prompt).toBeUndefined();
+    expect(request.input).toHaveLength(1);
+    const text = request.input![0]!.text;
+    expect(text).toMatch(/^\/code-review Before you start, also load and follow this installed skill: `security-review`\.\n\nReview GitHub pull request o\/r#1\./);
+    expect(request.input![0]!.mentions!.map((mention) => mention.resource.name)).toEqual(["code-review"]);
+    await harness.dispose();
+  });
+
+  it("uses the reviewSkill setting when no auto review skills are set", async () => {
+    setState(search([]));
+    const { harness, spawns, refresh } = await start({ reviewSkill: "code-review" }, [REVIEWS], { skills: ["code-review"] });
+    await refresh();
+    setState(search([node("o/r", 1)]));
+    await refresh();
+    expect(spawns()[0]!.input![0]!.text).toMatch(/^\/code-review Review GitHub pull request o\/r#1\./);
+    await harness.dispose();
+  });
+
+  it("without a matching project it uses the personal project; with neither it skips and does not retry", async () => {
+    setState(search([]));
+    const personal = await start({}, [REVIEWS], { projects: [PERSONAL] });
+    await personal.refresh();
+    setState(search([node("x/y", 1)]));
+    await personal.refresh();
+    expect(personal.spawns()[0]).toEqual(expect.objectContaining({ projectId: "proj_personal", environment: { type: "host", workspace: { type: "personal" } } }));
+    // An unattended choice is not remembered as the repo's project.
+    expect(await personal.bb.storage.kv.get("reviewProjects")).toEqual({});
+    await personal.harness.dispose();
+
+    setState(search([]));
+    const none = await start({}, [REVIEWS], { projects: [] });
+    await none.refresh();
+    setState(search([node("x/y", 1)]));
+    const snap = await none.refresh();
+    expect(snap.results.rev!.error).toBe("");
+    await none.refresh();
+    expect(none.spawns()).toHaveLength(0);
+    const projectReads = none.harness.sdk.callsTo("projects.list").length;
+    await none.refresh();
+    expect(none.harness.sdk.callsTo("projects.list")).toHaveLength(projectReads);
+    await none.harness.dispose();
+  });
+
+  it("reviews Delta PRs, and baselines a lane only from a full read of its hosts", async () => {
+    const DELTA = { deltaHost: "delta.example.com", deltaRepo: "acme/mono" };
+    const both = lane("rev", "is:open is:pr review-requested:@me", { sources: ["delta", "github"] });
+    // Delta is down on the first read: its backlog must not look new when it recovers.
+    setState({ ...search([node("o/r", 1)]), deltaFail: true, deltaItems: [deltaRow(5)] });
+    const { harness, spawns, refresh } = await start(DELTA, [both], { projects: [{ id: "proj_mono", kind: "standard", gitRemoteUrl: "https://delta.example.com/acme/mono" }, PERSONAL] });
+    await refresh();
+    setState({ ...search([node("o/r", 1)]), deltaItems: [deltaRow(5)] });
+    await refresh();
+    expect(spawns()).toHaveLength(0);
+    setState({ ...search([node("o/r", 1)]), deltaItems: [deltaRow(6), deltaRow(5)] });
+    await refresh();
+    expect(spawns()).toHaveLength(1);
+    expect(spawns()[0]!.projectId).toBe("proj_mono");
+    expect(spawns()[0]!.pluginMetadata).toEqual(expect.objectContaining({ itemKey: "delta:acme/mono#6", source: "delta", auto: true }));
+    expect(spawns()[0]!.prompt).toContain("dt --host delta.example.com -R acme/mono pr view 6");
+    await harness.dispose();
+  });
+
+  it("is off by default: nothing is spawned and the manual review still works", async () => {
+    setState(search([node("o/r", 1)]));
+    const { bb, harness, spawns, refresh } = await start({ autoReview: false }, [REVIEWS]);
+    await refresh();
+    setState(search([node("o/r", 2), node("o/r", 1)]));
+    const snap = await refresh();
+    expect(snap.autoReview).toBe(false);
+    expect(spawns()).toHaveLength(0);
+    const started = (await harness.callRpc("radar_review_start", {
+      key: "github:o/r#2",
+      request: { projectId: "proj_or", environment: { type: "project-default" }, input: [{ type: "text", text: "Review it", mentions: [] }] },
+    })) as { threadId: string };
+    expect(started.threadId).toBe("thr_1");
+    expect(spawns()[0]!.pluginMetadata).toEqual({ itemKey: "github:o/r#2", url: "https://github.com/o/r/pull/2", action: "review", source: "github" });
+    expect(await bb.storage.kv.get("reviewProjects")).toEqual({ "o/r": "proj_or" });
+    await harness.dispose();
+  });
+});

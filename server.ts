@@ -63,8 +63,20 @@ import {
   itemInView,
   laneInView,
   requestedCategory,
+  isReviewRequestLane,
   type View,
 } from "./lanes";
+import {
+  AUTO_REVIEW_CAP,
+  modelSpawnFields,
+  parseAutoReviewModel,
+  parseAutoReviewSkills,
+  pruneAutoSeen,
+  selectAutoReviews,
+  withExtraSkills,
+  type AutoReviewModel,
+  type AutoSeenStatus,
+} from "./auto-review";
 import { enabledSources } from "./lanes";
 import { slackBoardState } from "./slack-row";
 import { hosts, hostsSchema, readHosts, setHosts } from "./hosts";
@@ -173,6 +185,8 @@ const CLI_ROW_LIMIT = 80;
 const SEEN_CARRY_FACTOR = 4;
 /** Lane and focus descriptions: the same cap as the RPCs and the stored schemas. */
 const MAX_DESCRIPTION = 600;
+/** A lane's Auto Review baseline sits this far before its fetch, so a review requested during the fetch still counts as new. */
+const AUTO_BASELINE_SLACK_MS = 5 * 60_000;
 const DESCRIPTION_TOO_LONG = `Keep the description under ${MAX_DESCRIPTION} characters.`;
 
 /** The bb server may start with a GUI-app PATH; add the usual dev toolchain dirs. */
@@ -257,6 +271,8 @@ const snapshotSchema = z.object({
   skills: z.object({ reviewSkill: z.string(), gitstreamReviewSkill: z.string(), triageSkill: z.string() }),
   /** Items hidden one by one (radar_hidden_items lists them); already removed from `results`. */
   hiddenCount: z.number(),
+  /** Auto Review is on: new PRs in review-requested lanes start a review thread by themselves. */
+  autoReview: z.boolean(),
   /** Slack context: board items that public Slack threads link, by item key. */
   slack: z.object({
     enabled: z.boolean(),
@@ -458,6 +474,25 @@ export default async function plugin(bb: BbPluginApi) {
       label: "Review workflows · Issue triage skill (empty = none)",
       default: DEFAULT_SKILL_SETTINGS.triageSkill,
     },
+    autoReview: {
+      type: "boolean",
+      label: "Auto review · Start a review thread when a PR newly appears in a review-requested lane",
+      description:
+        "Off by default. Applies to GitHub and Delta PRs in lanes whose query has review-requested:, user-review-requested: or team-review-requested:. PRs already listed when you turn it on are never reviewed; drafts wait until they are ready. At most 3 threads start per refresh.",
+      default: false,
+    },
+    autoReviewSkills: {
+      type: "string",
+      label: "Auto review · Skills, comma-separated installed skill names (empty = the GitHub / Delta review skill)",
+      description: "The first skill installed for the project is invoked in the opening message; the others are named in the prompt for the agent to load.",
+      default: "",
+    },
+    autoReviewModel: {
+      type: "string",
+      label: "Auto review · Model, as provider/model with an optional reasoning level (empty = BB default)",
+      description: "Example: pi/anthropic/claude-fable-5-2 medium. The provider is the part before the first slash. A value that does not fit this form is ignored with a warning in the plugin log.",
+      default: "",
+    },
     slackMcpUrl: {
       type: "string",
       label: "Slack context · Slack MCP endpoint, https URL (empty = off)",
@@ -502,6 +537,9 @@ export default async function plugin(bb: BbPluginApi) {
     reviewSkill: string;
     gitstreamReviewSkill: string;
     triageSkill: string;
+    autoReview: boolean;
+    autoReviewSkills: string;
+    autoReviewModel: string;
     slackMcpUrl: string;
     slackTokenCommand: string;
     slackSweepMinutes: number;
@@ -529,6 +567,9 @@ export default async function plugin(bb: BbPluginApi) {
     reviewSkill: (values.reviewSkill ?? DEFAULT_SKILL_SETTINGS.reviewSkill).trim(),
     gitstreamReviewSkill: (values.gitstreamReviewSkill ?? DEFAULT_SKILL_SETTINGS.gitstreamReviewSkill).trim(),
     triageSkill: (values.triageSkill ?? DEFAULT_SKILL_SETTINGS.triageSkill).trim(),
+    autoReview: values.autoReview === true,
+    autoReviewSkills: (values.autoReviewSkills ?? "").trim(),
+    autoReviewModel: (values.autoReviewModel ?? "").trim(),
     // Same https-only rule as the AI fallback: the token is sent there.
     slackMcpUrl: fallbackBaseUrl(values.slackMcpUrl ?? ""),
     slackTokenCommand: (values.slackTokenCommand ?? "").trim(),
@@ -552,6 +593,23 @@ export default async function plugin(bb: BbPluginApi) {
   }
   let config = readConfig(await settings.get());
   applyHosts(config);
+  /** Parsed Auto Review skills ([] = the reviewSkill setting) and model (null = BB default). */
+  let autoSkills: string[] = [];
+  let autoModel: AutoReviewModel | null = null;
+  /** Reads the two Auto Review text settings; a bad value is logged once per change and ignored. */
+  function applyAutoReview(values: Config, previous?: Config): void {
+    const skills = parseAutoReviewSkills(values.autoReviewSkills);
+    const model = parseAutoReviewModel(values.autoReviewModel);
+    autoSkills = skills.skills;
+    autoModel = model.model;
+    if (skills.invalid.length > 0 && values.autoReviewSkills !== previous?.autoReviewSkills) {
+      bb.log.warn(`autoReviewSkills: ignored ${skills.invalid.map((name) => `"${name}"`).join(", ")} (not a skill name, or more than 8 skills)`);
+    }
+    if (model.error !== "" && values.autoReviewModel !== previous?.autoReviewModel) {
+      bb.log.warn(`autoReviewModel "${values.autoReviewModel.slice(0, 80)}" is ignored (${model.error}); auto reviews use the BB default`);
+    }
+  }
+  applyAutoReview(config);
 
   // Radar threads get radar-review / radar-triage on top of the radar CLI skill. Selecting
   // any skill filters this plugin's roots to the selection, so `radar` is always included.
@@ -592,6 +650,9 @@ export default async function plugin(bb: BbPluginApi) {
     "UPDATE slack_threads SET synced_ts = ''",
     // Delta PRs now also match their Meteorite and GitHub URLs; search every item in full once more.
     "DELETE FROM slack_issues",
+    // Auto Review: PR keys (lowercased) it has handled. status = seen (baseline, skipped or started) or
+    // retry (its one failed spawn, tried once more). A key is written before its thread is spawned.
+    "CREATE TABLE auto_review_seen (key TEXT PRIMARY KEY, status TEXT NOT NULL, at TEXT NOT NULL) WITHOUT ROWID",
   ]);
   const parseRow = (value: unknown): unknown => {
     try {
@@ -935,6 +996,7 @@ export default async function plugin(bb: BbPluginApi) {
       hosts: hosts(),
       skills: { reviewSkill: config.reviewSkill, gitstreamReviewSkill: config.gitstreamReviewSkill, triageSkill: config.triageSkill },
       hiddenCount: hiddenItems.length,
+      autoReview: config.autoReview,
       slack: slackState(),
     };
   }
@@ -1302,6 +1364,8 @@ export default async function plugin(bb: BbPluginApi) {
         if (disposed) return;
         fetchedAt = new Date().toISOString();
         reconcileHiddenItems();
+        // Auto Review never fails a refresh: runAutoReview logs and swallows its own errors.
+        await runAutoReview();
         // Drop results and seen sets for lanes that no longer exist.
         const ids = new Set(lanes.map((lane) => lane.id));
         for (const id of Object.keys(results)) if (!ids.has(id)) delete results[id];
@@ -1651,40 +1715,210 @@ export default async function plugin(bb: BbPluginApi) {
   async function startReview(key: string, request: Record<string, unknown>): Promise<{ threadId: string }> {
     const item = findItem(key);
     if (item === undefined) throw new UserError("That item is no longer in any lane; refresh and try again.");
+    return spawnReview(item, request, { skills: null, auto: false });
+  }
+
+  /**
+   * Starts the review / triage thread for an item and links it to the row. The manual action
+   * passes the composer's request; Auto Review passes one it built (`auto`), with its own skill
+   * list when set. `skills: null` means the host skill the Review workflows settings choose.
+   */
+  async function spawnReview(
+    item: RadarItem,
+    request: Record<string, unknown>,
+    options: { skills: string[] | null; auto: boolean },
+  ): Promise<{ threadId: string }> {
+    const key = item.key;
     const projectId = typeof request.projectId === "string" ? request.projectId : null;
-    const [context, sectionId, skill] = await Promise.all([reviewContext(key), reviewSectionId(), availableHostSkill(item, projectId)]);
-    const withSkill = skill !== null ? withSkillMention(request as { input?: unknown; prompt?: unknown }, skill) : request;
+    const hostSkill = hostSkillFor(item, config);
+    const wanted = options.skills ?? (hostSkill === null ? [] : [hostSkill]);
+    const [sectionId, skills] = await Promise.all([reviewSectionId(), installedSkills(wanted, projectId)]);
+    // Pi honours one leading skill mention: the first skill is the mention, the rest are named in the prompt.
+    const named = skills.length > 1 && typeof request.prompt === "string" ? { ...request, prompt: withExtraSkills(request.prompt, skills.slice(1)) } : request;
+    const withSkill = skills[0] !== undefined ? withSkillMention(named as { input?: unknown; prompt?: unknown }, skills[0]) : named;
     const thread = (await bb.sdk.threads.spawn({
       ...(withSkill as unknown as Parameters<typeof bb.sdk.threads.spawn>[0]),
       ...(sectionId !== null ? { sectionId } : {}),
-      title: context.title,
-      pluginMetadata: { itemKey: key, url: item.url, action: actionFor(item.kind), source: item.source },
+      title: reviewTitle(item),
+      pluginMetadata: { itemKey: key, url: item.url, action: actionFor(item.kind), source: item.source, ...(options.auto ? { auto: true } : {}) },
     })) as { id?: string; thread?: { id?: string } };
     const threadId = thread.id ?? thread.thread?.id;
     if (threadId === undefined) throw new Error("bb did not return the new thread id");
     reviews = { ...reviews, [key]: { threadId, at: new Date().toISOString() } };
-    if (typeof request.projectId === "string") reviewProjects = { ...reviewProjects, [item.repo]: request.projectId };
+    // Only a project the user picked in the composer is remembered for the repo.
+    if (!options.auto && projectId !== null) reviewProjects = { ...reviewProjects, [item.repo]: projectId };
     await Promise.all([bb.storage.kv.set("reviews", reviews), bb.storage.kv.set("reviewProjects", reviewProjects)]);
     publish();
     return { threadId };
   }
 
   /**
-   * The configured host skill for this item, if the target project can see it. An unknown
-   * skill would just render as literal "/name" text, so it is dropped (and logged) instead.
+   * The skills among `names` the target project can see. An unknown skill would just render
+   * as literal "/name" text, so it is dropped (and logged) instead. When the list cannot be
+   * read, the names are kept.
    */
-  async function availableHostSkill(item: Item, projectId: string | null): Promise<string | null> {
-    const name = hostSkillFor(item, config);
-    if (name === null) return null;
-    if (projectId === null) return name;
+  async function installedSkills(names: string[], projectId: string | null): Promise<string[]> {
+    if (names.length === 0 || projectId === null) return names;
     try {
       const { skills } = await bb.sdk.skills.list({ projectId, environmentId: null });
-      if (skills.some((skill) => skill.name === name)) return name;
-      bb.log.warn(`review skill "${name}" is not installed for project ${projectId}; starting without it`);
-      return null;
+      const known = new Set(skills.map((skill) => skill.name));
+      for (const name of names) {
+        if (!known.has(name)) bb.log.warn(`review skill "${name}" is not installed for project ${projectId}; starting without it`);
+      }
+      return names.filter((name) => known.has(name));
     } catch (error) {
       bb.log.warn(`could not list skills for ${projectId}: ${error instanceof Error ? error.message : String(error)}`);
-      return name;
+      return names;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Auto Review
+  // ---------------------------------------------------------------------------
+
+  /** Handled PR keys (lowercased), mirrored from auto_review_seen. */
+  const autoSeen = new Map<string, { status: AutoSeenStatus; at: string }>();
+  for (const row of db.prepare("SELECT key, status, at FROM auto_review_seen").all() as { key: string; status: string; at: string }[]) {
+    autoSeen.set(row.key, { status: row.status === "retry" ? "retry" : "seen", at: row.at });
+  }
+  const putAutoSeenRows = db.transaction((keys: string[], status: AutoSeenStatus, at: string) => {
+    const upsert = db.prepare("INSERT INTO auto_review_seen (key, status, at) VALUES (?, ?, ?) ON CONFLICT (key) DO UPDATE SET status = excluded.status");
+    for (const key of keys) upsert.run(key, status, at);
+  });
+  const deleteAutoSeenRows = db.transaction((keys: string[]) => {
+    const remove = db.prepare("DELETE FROM auto_review_seen WHERE key = ?");
+    for (const key of keys) remove.run(key);
+  });
+  /** Synchronous (database first, then memory), so a key is claimed before anything awaits. */
+  function setAutoSeen(keys: string[], status: AutoSeenStatus): void {
+    if (keys.length === 0) return;
+    const at = new Date().toISOString();
+    putAutoSeenRows(keys, status, at);
+    for (const key of keys) autoSeen.set(key, { status, at: autoSeen.get(key)?.at ?? at });
+  }
+  /** Lane id → the query it was baselined for and when. A lane without an entry only records its keys. */
+  type AutoBaselines = Record<string, { queryKey: string; at: number }>;
+  const storedBaselines = z
+    .record(z.string(), z.object({ queryKey: z.string(), at: z.number() }))
+    .safeParse(await bb.storage.kv.get<unknown>("autoReviewBaselines"));
+  // Off at start (also when it was turned off while the plugin was not running): start over when it comes back on.
+  let autoBaselines: AutoBaselines = storedBaselines.success && config.autoReview ? storedBaselines.data : {};
+  const persistAutoBaselines = () => bb.storage.kv.set("autoReviewBaselines", autoBaselines);
+  function resetAutoBaselines(): void {
+    autoBaselines = {};
+    void persistAutoBaselines().catch((error: unknown) => bb.log.warn(`auto review state write failed: ${String(error)}`));
+  }
+
+  /**
+   * Where an unattended review runs: the project matched to the repo (as the composer is
+   * seeded), else BB's personal project with a personal workspace: what the composer submits
+   * for "Don't work in a project". The review reads the PR through gh / dt, so it needs no
+   * checkout. Null when neither exists.
+   */
+  async function autoReviewTarget(repo: string): Promise<{ projectId: string; environment: Record<string, unknown> } | null> {
+    const matched = await defaultProjectFor(repo);
+    if (matched !== null) return { projectId: matched, environment: { type: "project-default" } };
+    const projects = await bb.sdk.projects.list({ includePersonal: true });
+    const list = Array.isArray(projects) ? projects : ((projects as { projects?: unknown[] }).projects ?? []);
+    const personal = (list as { id: string; kind?: string }[]).find((project) => project.kind === "personal");
+    return personal === undefined ? null : { projectId: personal.id, environment: { type: "host", workspace: { type: "personal" } } };
+  }
+
+  let autoCycle: Promise<void> = Promise.resolve();
+  /** One cycle at a time, so two refreshes that hold the same PR cannot both start its review. */
+  function runAutoReview(): Promise<void> {
+    autoCycle = autoCycle.then(autoReviewCycle).catch((error: unknown) => {
+      if (!disposed) bb.log.warn(`auto review failed: ${error instanceof Error ? error.message : String(error)}`);
+    });
+    return autoCycle;
+  }
+
+  async function autoReviewCycle(): Promise<void> {
+    if (!config.autoReview || disposed) return;
+    const enabled = enabledSources();
+    const eligible = lanes.filter(isReviewRequestLane);
+    let baselinesChanged = false;
+    // A deleted lane, or one whose query was edited, starts over.
+    for (const id of Object.keys(autoBaselines)) {
+      const lane = eligible.find((candidate) => candidate.id === id);
+      if (lane === undefined || laneQueryKey(lane) !== autoBaselines[id]!.queryKey) {
+        delete autoBaselines[id];
+        baselinesChanged = true;
+      }
+    }
+    const ready: { lane: Lane; baselineAt: number | null; items: RadarItem[] }[] = [];
+    let allComplete = true;
+    for (const lane of eligible) {
+      const result = results[lane.id];
+      const live = lane.sources.filter((source) => source !== "gitstream" && enabled.includes(source));
+      const complete =
+        result !== undefined && !result.loading && result.fetchedAt !== "" && live.every((source) => result.checkedSources?.includes(source) === true);
+      if (!complete) allComplete = false;
+      const baseline = autoBaselines[lane.id];
+      // A lane is baselined only from a full read: after a partial one, the failed host's
+      // backlog would all look new once it recovers.
+      if (result === undefined || (baseline === undefined && !complete)) continue;
+      ready.push({ lane, baselineAt: baseline?.at ?? null, items: result.items });
+    }
+    const plan = selectAutoReviews({
+      lanes: ready,
+      seen: new Map([...autoSeen].map(([key, entry]) => [key, entry.status])),
+      // Never for something the user hid, filtered out with Focus, or already has a thread for.
+      skip: (item) => isHidden(item) || !visible(item) || reviews[item.key] !== undefined,
+    });
+    setAutoSeen([...plan.baseline, ...plan.markSeen], "seen");
+    for (const entry of ready) {
+      if (entry.baselineAt !== null) continue;
+      const fetched = Date.parse(results[entry.lane.id]?.fetchedAt ?? "");
+      autoBaselines[entry.lane.id] = { queryKey: laneQueryKey(entry.lane), at: (Number.isFinite(fetched) ? fetched : Date.now()) - AUTO_BASELINE_SLACK_MS };
+      baselinesChanged = true;
+      bb.log.info(`auto review: lane ${entry.lane.id} recorded ${entry.items.length} listed item(s); only PRs that appear from now on are reviewed`);
+    }
+    if (baselinesChanged) await persistAutoBaselines();
+    for (const item of plan.spawn) {
+      // Re-read each time: turning the setting off stops the cycle before its next spawn.
+      if (!config.autoReview || disposed) break;
+      const key = normKey(item.key);
+      const retried = autoSeen.get(key)?.status === "retry";
+      // Claimed before the spawn and never released on a crash: at most one thread per key,
+      // across reloads too. A started-but-unrecorded review is the cost of a crash here.
+      setAutoSeen([key], "seen");
+      if (reviews[item.key] !== undefined) continue;
+      try {
+        const target = await autoReviewTarget(item.repo);
+        if (target === null) {
+          bb.log.warn(`auto review skipped ${item.key}: no bb project matches ${item.repo} and there is no personal project; it will not be retried`);
+          continue;
+        }
+        // Turned off while the project was resolved: no spawn.
+        if (!config.autoReview || disposed) break;
+        const { threadId } = await spawnReview(
+          item,
+          // A retry drops the model override, in case the host refused that provider or model.
+          { ...target, prompt: reviewPrompt(item), ...modelSpawnFields(retried ? null : autoModel) },
+          { skills: autoSkills.length > 0 ? autoSkills : null, auto: true },
+        );
+        bb.log.info(`auto review started for ${item.key}: thread ${threadId}`);
+      } catch (error) {
+        if (disposed) break;
+        const message = error instanceof Error ? error.message : String(error);
+        if (retried) bb.log.warn(`auto review of ${item.key} failed again (${message}); giving up on it`);
+        else {
+          setAutoSeen([key], "retry");
+          bb.log.warn(`auto review of ${item.key} failed (${message}); it will be tried once more next refresh${autoModel !== null ? ", on the BB default model" : ""}`);
+        }
+      }
+    }
+    if (plan.deferred > 0) bb.log.info(`auto review: ${plan.deferred} more PR(s) wait for the next refresh (${AUTO_REVIEW_CAP} per refresh)`);
+    // Forget old keys only after a full read of every eligible lane, so an outage cannot
+    // drop a key whose PR is merely unreadable right now.
+    if (allComplete && autoSeen.size > 0) {
+      const present = new Set(eligible.flatMap((lane) => (results[lane.id]?.items ?? []).map((item) => normKey(item.key))));
+      const drop = pruneAutoSeen([...autoSeen].map(([key, entry]) => ({ key, at: entry.at })), present, Date.now());
+      if (drop.length > 0) {
+        deleteAutoSeenRows(drop);
+        for (const key of drop) autoSeen.delete(key);
+      }
     }
   }
 
@@ -2328,6 +2562,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (lane !== undefined) {
         await refreshLane(lane);
         if (isMentionLane(lane)) await syncMentions().catch((error: unknown) => bb.log.warn(`mention sync failed: ${String(error)}`));
+        if (isReviewRequestLane(lane)) await runAutoReview();
       }
       else await refreshAll();
       return snapshot();
@@ -2376,8 +2611,17 @@ export default async function plugin(bb: BbPluginApi) {
     if (disposed) return;
     const hadLabels = labelRepo();
     const hadDelta = JSON.stringify(hosts().delta);
+    const previous = config;
     config = readConfig(values);
     applyHosts(config);
+    applyAutoReview(config, previous);
+    // Off: the running cycle stops before its next spawn (it re-reads config.autoReview), and the
+    // baselines are dropped so that turning it on again records the board afresh instead of
+    // reviewing what arrived meanwhile.
+    if (previous.autoReview !== config.autoReview) {
+      resetAutoBaselines();
+      bb.log.info(`auto review ${config.autoReview ? "on: PRs already listed are recorded, not reviewed" : "off"}`);
+    }
     if (JSON.stringify(hosts().delta) !== hadDelta) deltaMe = "";
     if (labelRepo() !== "" && labelRepo() !== hadLabels) void buildLabelIndex();
     slackToken = null;
@@ -2446,6 +2690,8 @@ export default async function plugin(bb: BbPluginApi) {
     "",
     "Repos are owner/name (or a unique tail, e.g. billing); areas of the area repo (a setting)",
     "are //<path> label keys (or a unique tail, e.g. mobile); no-area is that repo without an area label.",
+    "Auto Review (settings autoReview, autoReviewSkills, autoReviewModel as provider/model [reasoning]) starts a",
+    "review thread for each PR that newly appears in a review-requested lane; status shows when it is on.",
     "hide/show work on whole repos/areas (Focus); hide-item/unhide-item on single items. An item hide",
     `lasts until undone; one whose item has been in no lane for ${HIDDEN_STALE_DAYS} days is dropped.`,
   ].join("\n");
@@ -2526,7 +2772,9 @@ export default async function plugin(bb: BbPluginApi) {
                 ? `focus: off (last: ${focusState.summary || describeScope(focusState)}; bb radar focus --on to resume)`
                 : "focus: off";
             const hiddenLine = hiddenItems.length > 0 ? [`hidden items: ${hiddenItems.length} (bb radar hidden)`] : [];
-            return { exitCode: 0, stdout: [`fetched ${fetchedAt || "(never)"}`, filterLine, ...hiddenLine, ...lines].join("\n") };
+            const autoLanes = lanes.filter(isReviewRequestLane).map((lane) => lane.id);
+            const autoLine = config.autoReview ? [`auto review: ON for ${autoLanes.length > 0 ? autoLanes.join(", ") : "no lane (none has review-requested:)"}`] : [];
+            return { exitCode: 0, stdout: [`fetched ${fetchedAt || "(never)"}`, filterLine, ...hiddenLine, ...autoLine, ...lines].join("\n") };
           }
           case "list": {
             if (fetchedAt === "") await refreshAll();

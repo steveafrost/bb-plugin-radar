@@ -15,7 +15,7 @@ import type { DraftResult, HiddenEntry, Lane, LaneResult, RadarItem, RadarSnapsh
 import type { ExperimentalBadge, NewThreadComposerProps, PluginNavPanelProps } from "@get-bb/plugin-sdk/app";
 import type { AiOverride } from "./ai";
 import type { ExperimentalProviderModelPickerValue } from "@get-bb/plugin-sdk/app";
-import { CATEGORY_LABEL, enabledSources, itemInView, laneInView, moveInView, SOURCE_LABEL, SOURCES, viewFrom, VIEWS, type Category, type Source, type View } from "./lanes";
+import { CATEGORY_LABEL, enabledSources, isReviewRequestLane, itemInView, laneInView, moveInView, SOURCE_LABEL, SOURCES, viewFrom, VIEWS, type Category, type Source, type View } from "./lanes";
 
 const sourceHint = (source: Source): string => {
   const { gitstream, delta } = hosts();
@@ -985,6 +985,7 @@ function LaneCard({
   hidden,
   otherKind,
   view,
+  autoReview,
   first,
   last,
   onToggle,
@@ -995,6 +996,8 @@ function LaneCard({
   onRefresh,
 }: {
   lane: Lane;
+  /** Auto Review is on and this lane lists review requests: new PRs here start a review thread. */
+  autoReview: boolean;
   result: LaneResult | undefined;
   query: string;
   /** Items the focus filter removed from this lane. */
@@ -1041,6 +1044,11 @@ function LaneCard({
         >
           <Glyph name={collapsed ? "chevronRight" : "chevronDown"} className="radar-icon" />
           <span className="radar-lane__title">{lane.title}</span>
+          {autoReview ? (
+            <span className="radar-chip radar-chip--muted" title="Auto review is on: a PR that newly appears in this lane starts a review thread. Change it in Settings → Plugins → Radar.">
+              Auto review
+            </span>
+          ) : null}
           {result?.loading ? <Glyph name="spinner" className="radar-icon radar-spin" /> : null}
         </button>
         <span className="radar-lane__tools">
@@ -1870,6 +1878,7 @@ function RadarPage({ subPath }: PluginNavPanelProps) {
             hidden={hidden}
             otherKind={otherKind}
             view={view}
+            autoReview={snapshot?.autoReview === true && isReviewRequestLane(lane)}
             first={index === 0}
             last={index === visibleLanes.length - 1}
             onToggle={() => void mutate(rpc.call("radar_lane_upsert", { lane: { ...lane, collapsed: !lane.collapsed } }))}

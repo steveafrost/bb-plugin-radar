@@ -51,6 +51,33 @@ shows whatever is current.
     `reviewSkill` (GitHub/Delta PRs) and `triageSkill` (issues) choose it; empty
     (the default) means none. It is skipped when the target project
     cannot see that skill, or when you already picked a skill in the composer.
+- **Auto Review** (off by default; setting `autoReview`): a GitHub or Delta PR
+  that newly appears in a review-requested lane starts the same review thread
+  the row's Review action starts, without opening the composer or leaving the
+  page. The row links to the thread as usual, and the lane heading shows an
+  **Auto review** chip.
+  - Lanes: those whose query has a positive `review-requested:`,
+    `user-review-requested:` or `team-review-requested:`. `reviewed-by:` lanes
+    and Gitstream history do not count.
+  - The backlog is never reviewed. When you turn it on, add or edit a lane, or
+    Radar starts with no stored state, the PRs already listed are only
+    recorded. A lane is recorded after a full read of its hosts.
+  - Not reviewed: drafts (they start once ready), PRs you hid or that Focus
+    filters out, PRs that already have a thread, and an old PR that slides into
+    a full lane as others leave (last updated before the lane was recorded).
+  - At most 3 threads start per refresh; the rest start on the next ones. A PR
+    never gets a second thread, also after a plugin reload.
+  - The thread runs in the project matched to the repo, else in BB's personal
+    project ("Don't work in a project"). With neither, the PR is skipped.
+  - `autoReviewSkills`: comma-separated installed skill names; empty uses
+    `reviewSkill`. The first one installed for the project is invoked in the
+    opening message, the others are named in the prompt for the agent to load.
+  - `autoReviewModel`: `provider/model`, optionally followed by a space and a
+    reasoning level, for example `pi/anthropic/claude-fable-5-2 medium`. The
+    provider is the part before the first slash. Empty uses the BB default. A
+    value that does not fit is ignored with a warning in the plugin log.
+  - A failed spawn never fails the refresh. It is tried once more on the next
+    refresh, on the BB default model, then dropped. Both are logged.
 - **Rebase**: your own open PRs get a **Rebase** hover action. It asks
   "Rebase onto base?" inline (Confirm/Cancel), then shows busy, "Rebased",
   "Up to date" or the error on the row, and refreshes the lanes showing that PR.
@@ -112,7 +139,7 @@ state and results cache are moved into the database on load and their kv keys de
 
 AI execution uses a BB build exposing `experimental_ai.complete`. On other hosts, the AI fallback (`aiBaseUrl` https only, `aiKeyEnv`, `aiModel`; all three required) sends the key from that bb server environment variable to that endpoint; with neither, Radar reports that AI is unavailable, disables AI drafting, and keeps heuristic repo/area matching and manual focus controls. API availability is not a claim that every selectable model supports text completion. Provider failures are surfaced. Focus also falls back to name matching after a provider error.
 
-Settings use a **Sources** section that reports which sources Radar can read right now and what each one still needs, and an **AI & focus** section for model selection. Setting labels carry prefixes for **AI & focus**, **Sources**, **Refresh & retention**, and **Review workflows**. The current SDK has neither grouped nor provider/model setting descriptors. Its picker currently requires a concrete value, so Radar wraps it in an optional, explicitly saved override editor rather than passing `null` to the host component.
+Settings use a **Sources** section that reports which sources Radar can read right now and what each one still needs, and an **AI & focus** section for model selection. Setting labels carry prefixes for **AI & focus**, **Sources**, **Refresh & retention**, **Review workflows**, and **Auto review**. The current SDK has neither grouped nor provider/model setting descriptors. Its picker currently requires a concrete value, so Radar wraps it in an optional, explicitly saved override editor rather than passing `null` to the host component.
 
 ## Develop
 
@@ -140,6 +167,7 @@ Radar needs `gh` signed in on the bb host. Everything else is in
 | `draftNotes` | Plain-words context for the drafter: which repos live where, team names, label conventions. |
 | `maxAgeDays`, `refreshSeconds` | Hide items not updated in N days (default 60, 0 = no limit); poll interval (min 30s). |
 | `reviewSection`, `reviewSkill`, `gitstreamReviewSkill`, `triageSkill` | Thread section for Radar threads, and an installed skill to invoke per kind. |
+| `autoReview`, `autoReviewSkills`, `autoReviewModel` | Auto Review: start a review thread for each PR that newly appears in a review-requested lane (default off); the skills to use (comma-separated, empty = `reviewSkill`); the model as `provider/model [reasoning]` (empty = BB default). |
 | `slackMcpUrl`, `slackTokenCommand`, `slackSweepMinutes` | Slack context: an MCP endpoint exposing `slack_search_public` and `slack_read_thread` (https), a command that prints its bearer token (run without a shell; last line wins), and the sweep interval (default 30, min 10). Both of the first two set = on. At Shopify: `https://tool-gateway.shopify.io/mcp` and `dev tokens get tool_gateway/personal`. |
 
 Example for a monorepo on Delta:

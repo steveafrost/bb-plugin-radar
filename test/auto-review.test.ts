@@ -1,0 +1,201 @@
+import { describe, expect, it } from "vitest";
+import {
+  AUTO_REVIEW_CAP,
+  autoReviewable,
+  modelSpawnFields,
+  parseAutoReviewModel,
+  parseAutoReviewSkills,
+  pruneAutoSeen,
+  selectAutoReviews,
+  withExtraSkills,
+  type AutoCandidate,
+  type AutoSeenStatus,
+} from "../auto-review";
+import { DEFAULT_LANES, inferCategory, isReviewRequestLane } from "../lanes";
+
+const gh = (query: string, sources: string[] = ["github"]) => ({ sources, query });
+
+describe("isReviewRequestLane", () => {
+  it("is true for a positive review-requested qualifier on a live source", () => {
+    expect(isReviewRequestLane(gh("is:open is:pr review-requested:@me"))).toBe(true);
+    expect(isReviewRequestLane(gh("is:pr user-review-requested:@me archived:false"))).toBe(true);
+    expect(isReviewRequestLane(gh("team-review-requested:acme/payments is:open", ["delta", "github"]))).toBe(true);
+    expect(isReviewRequestLane(gh("is:pr Review-Requested:@me"))).toBe(true);
+    expect(isReviewRequestLane(DEFAULT_LANES.find((lane) => lane.id === "reviews")!)).toBe(true);
+  });
+  it("is false for reviewed-by lanes, though they share the reviews category", () => {
+    const lane = gh("is:open is:pr reviewed-by:@me");
+    expect(inferCategory(lane)).toBe("reviews");
+    expect(isReviewRequestLane(lane)).toBe(false);
+  });
+  it("is false for a negated or empty qualifier, other lanes and Gitstream-only history", () => {
+    expect(isReviewRequestLane(gh("is:open is:pr -review-requested:@me"))).toBe(false);
+    expect(isReviewRequestLane(gh("is:open is:pr review-requested:"))).toBe(false);
+    expect(isReviewRequestLane(gh("is:open is:pr author:@me"))).toBe(false);
+    expect(isReviewRequestLane(gh("is:pr not-review-requested:@me"))).toBe(false);
+    expect(isReviewRequestLane({ sources: ["gitstream"], gitstream: { reviewRequested: "@me" } })).toBe(false);
+    expect(isReviewRequestLane({ sources: ["gitstream"], query: "review-requested:@me" })).toBe(false);
+    expect(isReviewRequestLane(DEFAULT_LANES.find((lane) => lane.id === "mine")!)).toBe(false);
+    expect(isReviewRequestLane({})).toBe(false);
+  });
+});
+
+describe("parseAutoReviewSkills", () => {
+  it("splits on commas, strips a typed trigger and removes duplicates", () => {
+    expect(parseAutoReviewSkills(" code-review, /security-review ,$docs:review,code-review,, ")).toEqual({
+      skills: ["code-review", "security-review", "docs:review"],
+      invalid: [],
+    });
+  });
+  it("is empty for an empty or non-string value", () => {
+    expect(parseAutoReviewSkills("")).toEqual({ skills: [], invalid: [] });
+    expect(parseAutoReviewSkills(undefined)).toEqual({ skills: [], invalid: [] });
+  });
+  it("reports names that are not skill names and keeps the rest", () => {
+    expect(parseAutoReviewSkills("two words, ok, -dash, a/b")).toEqual({ skills: ["ok"], invalid: ["two words", "-dash", "a/b"] });
+  });
+  it("keeps at most 8 skills", () => {
+    const parsed = parseAutoReviewSkills(Array.from({ length: 10 }, (_, i) => `s${i}`).join(","));
+    expect(parsed.skills).toHaveLength(8);
+    expect(parsed.invalid).toEqual(["s8", "s9"]);
+  });
+});
+
+describe("parseAutoReviewModel", () => {
+  it("is the BB default when empty", () => {
+    expect(parseAutoReviewModel("")).toEqual({ model: null, error: "" });
+    expect(parseAutoReviewModel("   ")).toEqual({ model: null, error: "" });
+    expect(parseAutoReviewModel(undefined)).toEqual({ model: null, error: "" });
+  });
+  it("reads provider/model, where the model may hold slashes", () => {
+    expect(parseAutoReviewModel("codex/gpt-5")).toEqual({ model: { providerId: "codex", model: "gpt-5" }, error: "" });
+    expect(parseAutoReviewModel(" pi/anthropic/claude-fable-5-2 ")).toEqual({ model: { providerId: "pi", model: "anthropic/claude-fable-5-2" }, error: "" });
+  });
+  it("reads an optional reasoning level after a space", () => {
+    expect(parseAutoReviewModel("pi/anthropic/claude-fable-5-2  medium")).toEqual({
+      model: { providerId: "pi", model: "anthropic/claude-fable-5-2", reasoningLevel: "medium" },
+      error: "",
+    });
+  });
+  it("rejects malformed values with a reason and no model", () => {
+    for (const value of ["gpt-5", "/gpt-5", "codex/", "codex//x", "codex/gpt 5 high", "co dex/gpt-5", "codex/gpt-5 hi!gh", "codex/$(rm)", "-p/x"]) {
+      const parsed = parseAutoReviewModel(value);
+      expect(parsed.model, value).toBeNull();
+      expect(parsed.error, value).toMatch(/provider\/model/);
+    }
+  });
+  it("maps to spawn fields with explicit provenance, or to nothing", () => {
+    expect(modelSpawnFields(null)).toEqual({});
+    expect(modelSpawnFields({ providerId: "pi", model: "a/b" })).toEqual({
+      providerId: "pi",
+      model: "a/b",
+      executionInputSources: { providerId: "explicit", model: "explicit" },
+    });
+    expect(modelSpawnFields({ providerId: "pi", model: "a/b", reasoningLevel: "high" })).toEqual({
+      providerId: "pi",
+      model: "a/b",
+      reasoningLevel: "high",
+      executionInputSources: { providerId: "explicit", model: "explicit", reasoningLevel: "explicit" },
+    });
+  });
+});
+
+describe("withExtraSkills", () => {
+  it("leaves the prompt alone without extra skills", () => {
+    expect(withExtraSkills("Review it.", [])).toBe("Review it.");
+  });
+  it("names the extra skills before the prompt", () => {
+    expect(withExtraSkills("Review it.", ["sec"])).toBe("Before you start, also load and follow this installed skill: `sec`.\n\nReview it.");
+    expect(withExtraSkills("Review it.", ["sec", "docs"])).toMatch(/^Before you start, also load and follow these installed skills: `sec`, `docs`\.\n\nReview it\.$/);
+  });
+});
+
+const BASE = Date.parse("2026-12-10T12:00:00Z");
+const pr = (n: number, over: Partial<AutoCandidate> = {}): AutoCandidate => ({
+  key: `github:o/r#${n}`, kind: "pr", source: "github", draft: false, updatedAt: new Date(BASE + 60_000).toISOString(), ...over,
+});
+const select = (lanes: { baselineAt: number | null; items: AutoCandidate[] }[], seen: [string, AutoSeenStatus][] = [], skip: (item: AutoCandidate) => boolean = () => false, cap?: number) =>
+  selectAutoReviews({ lanes, seen: new Map(seen), skip, ...(cap === undefined ? {} : { cap }) });
+
+describe("autoReviewable", () => {
+  it("is only GitHub and Delta pull requests", () => {
+    expect(autoReviewable({ kind: "pr", source: "github" })).toBe(true);
+    expect(autoReviewable({ kind: "pr", source: "delta" })).toBe(true);
+    expect(autoReviewable({ kind: "pr", source: "gitstream" })).toBe(false);
+    expect(autoReviewable({ kind: "issue", source: "github" })).toBe(false);
+  });
+});
+
+describe("selectAutoReviews", () => {
+  it("records a lane without a baseline and starts nothing", () => {
+    const plan = select([{ baselineAt: null, items: [pr(1), pr(2, { draft: true }), pr(3, { kind: "issue" }), pr(4, { source: "gitstream" })] }]);
+    expect(plan.spawn).toEqual([]);
+    expect(plan.baseline).toEqual(["github:o/r#1", "github:o/r#2"]);
+    expect(plan.markSeen).toEqual([]);
+  });
+  it("starts only keys that appear after the baseline", () => {
+    const plan = select([{ baselineAt: BASE, items: [pr(1), pr(2), pr(3)] }], [["github:o/r#1", "seen"], ["github:o/r#2", "seen"]]);
+    expect(plan.spawn.map((item) => item.key)).toEqual(["github:o/r#3"]);
+    expect(plan.baseline).toEqual([]);
+  });
+  it("matches seen keys case-insensitively", () => {
+    const plan = select([{ baselineAt: BASE, items: [pr(1, { key: "github:O/R#1" })] }], [["github:o/r#1", "seen"]]);
+    expect(plan.spawn).toEqual([]);
+  });
+  it("caps the starts and leaves the rest unrecorded for the next cycle", () => {
+    const items = [1, 2, 3, 4, 5].map((n) => pr(n));
+    const plan = select([{ baselineAt: BASE, items }]);
+    expect(AUTO_REVIEW_CAP).toBe(3);
+    expect(plan.spawn.map((item) => item.key)).toEqual(["github:o/r#1", "github:o/r#2", "github:o/r#3"]);
+    expect(plan.deferred).toBe(2);
+    expect(plan.markSeen).toEqual([]);
+    const next = select([{ baselineAt: BASE, items }], plan.spawn.map((item) => [item.key, "seen"]));
+    expect(next.spawn.map((item) => item.key)).toEqual(["github:o/r#4", "github:o/r#5"]);
+    expect(next.deferred).toBe(0);
+  });
+  it("starts a PR once when two lanes hold it", () => {
+    const plan = select([{ baselineAt: BASE, items: [pr(1)] }, { baselineAt: BASE, items: [pr(1), pr(2)] }]);
+    expect(plan.spawn.map((item) => item.key)).toEqual(["github:o/r#1", "github:o/r#2"]);
+  });
+  it("does not start a PR that a lane being baselined in the same cycle also holds", () => {
+    const plan = select([{ baselineAt: BASE, items: [pr(1)] }, { baselineAt: null, items: [pr(1)] }]);
+    expect(plan.spawn).toEqual([]);
+    expect(plan.baseline).toEqual(["github:o/r#1"]);
+  });
+  it("records skipped items (hidden, out of focus, already reviewed) without starting them", () => {
+    const plan = select([{ baselineAt: BASE, items: [pr(1), pr(2)] }], [], (item) => item.key.endsWith("#1"));
+    expect(plan.markSeen).toEqual(["github:o/r#1"]);
+    expect(plan.spawn.map((item) => item.key)).toEqual(["github:o/r#2"]);
+  });
+  it("leaves drafts unrecorded, so they start once ready", () => {
+    const draft = select([{ baselineAt: BASE, items: [pr(1, { draft: true })] }]);
+    expect(draft).toEqual({ baseline: [], markSeen: [], spawn: [], deferred: 0 });
+    expect(select([{ baselineAt: BASE, items: [pr(1)] }]).spawn).toHaveLength(1);
+  });
+  it("records, without starting, an unseen PR last updated before the lane's baseline", () => {
+    const old = pr(1, { updatedAt: new Date(BASE - 86_400_000).toISOString() });
+    const plan = select([{ baselineAt: BASE, items: [old, pr(2), pr(3, { updatedAt: "" })] }]);
+    expect(plan.markSeen).toEqual(["github:o/r#1"]);
+    expect(plan.spawn.map((item) => item.key)).toEqual(["github:o/r#2", "github:o/r#3"]);
+  });
+  it("tries a key marked retry again, whatever its age, and never issues or Gitstream PRs", () => {
+    const stale = pr(1, { updatedAt: new Date(BASE - 86_400_000).toISOString() });
+    const plan = select([{ baselineAt: BASE, items: [stale, pr(2, { kind: "issue" }), pr(3, { source: "gitstream" })] }], [["github:o/r#1", "retry"]]);
+    expect(plan.spawn.map((item) => item.key)).toEqual(["github:o/r#1"]);
+    expect(plan.markSeen).toEqual([]);
+  });
+});
+
+describe("pruneAutoSeen", () => {
+  const now = BASE;
+  const days = (n: number) => new Date(now - n * 86_400_000).toISOString();
+  it("drops keys recorded 30+ days ago that are in no lane, and keeps present ones", () => {
+    const rows = [{ key: "a", at: days(40) }, { key: "b", at: days(40) }, { key: "c", at: days(2) }, { key: "d", at: "junk" }];
+    expect(pruneAutoSeen(rows, new Set(["a"]), now).sort()).toEqual(["b", "d"]);
+  });
+  it("over the cap, drops the oldest absent keys only", () => {
+    const rows = [{ key: "a", at: days(5) }, { key: "b", at: days(4) }, { key: "c", at: days(3) }, { key: "d", at: days(9) }];
+    expect(pruneAutoSeen(rows, new Set(["d"]), now, 30, 2)).toEqual(["a", "b"]);
+    expect(pruneAutoSeen(rows, new Set(["a", "b", "c", "d"]), now, 30, 2)).toEqual([]);
+  });
+});
