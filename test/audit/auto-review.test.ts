@@ -16,7 +16,7 @@ type SpawnArgs = {
   pluginMetadata: Record<string, unknown>; providerId?: string; model?: string; reasoningLevel?: string; executionInputSources?: unknown;
 };
 
-async function start(settings: Record<string, unknown>, lanes: unknown[], options: { projects?: unknown[]; skills?: string[]; spawn?: (n: number) => unknown } = {}) {
+async function start(settings: Record<string, unknown>, lanes: unknown[], options: { projects?: unknown[]; skills?: string[]; spawn?: (n: number) => unknown; archived?: Set<string> } = {}) {
   let spawned = 0;
   const projects = options.projects ?? [PROJECT, PERSONAL];
   const host = createFakePluginHost({
@@ -27,6 +27,8 @@ async function start(settings: Record<string, unknown>, lanes: unknown[], option
       threadSections: { list: () => [{ id: "sec_reviews", name: "Reviews" }] },
       skills: { list: () => ({ skills: (options.skills ?? []).map((name) => ({ name })) }) },
       threads: {
+        // An archived thread reads back with archivedAt set, which is what makes Radar drop the row's link.
+        get: ({ threadId }: { threadId: string }) => ({ id: threadId, archivedAt: options.archived?.has(threadId) === true ? 1 : null, deletedAt: null }),
         spawn: () => {
           spawned++;
           return options.spawn !== undefined ? options.spawn(spawned) : { id: `thr_${spawned}` };
@@ -520,6 +522,156 @@ describe("audit: auto review", () => {
       expect(again.stdout).toContain("No listed PR");
       expect((await harness.runCli(["auto-review"])).exitCode).toBe(1);
       expect((await harness.runCli(["auto-review", "--lane", "nope", "--yes"])).stderr).toContain("No lane");
+      await harness.dispose();
+    });
+
+    describe("after the auto review thread is archived", () => {
+      type Listed = Snap & { autoListable: Record<string, string[]> };
+      const tick = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+      /**
+       * What an archive does: the poll service refreshes, reads each linked thread, and drops the
+       * links of archived ones. Returns the snapshot once those links are gone.
+       */
+      async function archive(harness: Awaited<ReturnType<typeof start>>["harness"], archived: Set<string>, threadIds: string[]): Promise<Listed> {
+        for (const id of threadIds) archived.add(id);
+        const service = harness.runService("poll");
+        let snap = (await harness.callRpc("radar_snapshot", null)) as Listed;
+        for (let i = 0; i < 100 && Object.values(snap.reviews).some((review) => archived.has(review.threadId)); i++) {
+          await tick(20);
+          snap = (await harness.callRpc("radar_snapshot", null)) as Listed;
+        }
+        service.controller.abort();
+        await service.done;
+        expect(Object.values(snap.reviews).filter((review) => archived.has(review.threadId))).toEqual([]);
+        return snap;
+      }
+      const all = five().map((entry) => `github:o/r#${(entry as { number: number }).number}`);
+      /** Five listed PRs, all auto-reviewed through the action, then all five threads archived. */
+      async function reviewedAndArchived() {
+        setState(search(five()));
+        const archived = new Set<string>();
+        const booted = await start({}, [REVIEWS], { archived });
+        const before = (await booted.refresh()) as unknown as Listed;
+        // The panel's confirm count reads this set.
+        expect(before.autoListable).toEqual({ rev: all });
+        await queue(booted.harness);
+        await booted.refresh();
+        expect(booted.spawns()).toHaveLength(5);
+        const gone = await archive(booted.harness, archived, ["thr_1", "thr_2", "thr_3", "thr_4", "thr_5"]);
+        expect(gone.reviews).toEqual({});
+        return { ...booted, archived, gone };
+      }
+
+      it("the action offers and queues nothing, and no second thread starts", async () => {
+        const { harness, spawns, refresh, gone } = await reviewedAndArchived();
+        // "Start reviews for N listed PRs?": N is 0, so the button is not offered.
+        expect(gone.autoListable).toEqual({});
+        expect(((await refresh()) as unknown as Listed).autoListable).toEqual({});
+        const snap = await queue(harness);
+        expect(snap.autoQueue).toEqual({});
+        // Keys the panel confirmed before the archive are refused too.
+        expect((await queue(harness, "rev", all)).autoQueue).toEqual({});
+        await refresh();
+        await refresh();
+        expect(spawns()).toHaveLength(5);
+        expect((await harness.runCli(["status"])).stdout).not.toContain("queued");
+        await harness.dispose();
+      });
+
+      it("bb radar auto-review previews none, queues none with --yes, and reports 0 as JSON", async () => {
+        const { harness, spawns, refresh } = await reviewedAndArchived();
+        const dry = await harness.runCli(["auto-review", "--lane", "rev"]);
+        expect(dry.exitCode).toBe(0);
+        expect(dry.stdout).toContain("No listed PR in rev needs a review; nothing queued");
+        const run = await harness.runCli(["auto-review", "--lane", "rev", "--yes"]);
+        expect(run.exitCode).toBe(0);
+        expect(run.stdout).toContain("nothing queued");
+        const json = await harness.runCli(["auto-review", "--lane", "rev", "--yes", "--json"]);
+        expect(JSON.parse(json.stdout!)).toEqual({ laneId: "rev", queued: 0, keys: [], waiting: 0 });
+        await refresh();
+        expect(spawns()).toHaveLength(5);
+        await harness.dispose();
+      });
+
+      it("stays so after a plugin reload, for the action and the CLI", async () => {
+        const first = await reviewedAndArchived();
+        expect(await first.bb.storage.kv.get("reviews")).toEqual({});
+        const { default: plugin } = await import("../../server");
+        const next = await first.harness.reload(plugin);
+        const loaded = (await next.harness.callRpc("radar_refresh", null)) as Listed;
+        expect(loaded.reviews).toEqual({});
+        expect(loaded.autoListable).toEqual({});
+        expect(((await next.harness.callRpc("radar_auto_review_queue", { laneId: "rev" })) as Listed).autoQueue).toEqual({});
+        const json = await next.harness.runCli(["auto-review", "--lane", "rev", "--yes", "--json"]);
+        expect(JSON.parse(json.stdout!)).toEqual({ laneId: "rev", queued: 0, keys: [], waiting: 0 });
+        await next.harness.callRpc("radar_refresh", null);
+        await next.harness.callRpc("radar_refresh", null);
+        expect(next.harness.sdk.callsTo("threads.spawn")).toHaveLength(0);
+        await next.harness.dispose();
+      });
+
+      it("a manual review of such a PR still starts, and a PR that was only listed is still offered", async () => {
+        setState(search(five()));
+        const archived = new Set<string>();
+        const { harness, spawns, refresh } = await start({}, [REVIEWS], { archived });
+        await refresh();
+        await queue(harness, "rev", ["github:o/r#1"]);
+        expect(spawns()).toHaveLength(1);
+        const gone = await archive(harness, archived, ["thr_1"]);
+        // #1 had its auto review; #2 to #5 were only recorded at the baseline.
+        expect(gone.autoListable).toEqual({ rev: all.slice(1) });
+        const manual = (await harness.callRpc("radar_review_start", {
+          key: "github:o/r#1",
+          request: { projectId: "proj_or", environment: { type: "project-default" }, input: [{ type: "text", text: "Review it", mentions: [] }] },
+        })) as { threadId: string };
+        expect(manual.threadId).toBe("thr_2");
+        expect(spawns()[1]!.pluginMetadata).toEqual({ itemKey: "github:o/r#1", url: "https://github.com/o/r/pull/1", action: "review", source: "github" });
+        await harness.dispose();
+      });
+    });
+
+    it("a PR whose spawn failed twice is offered again, and reviewed once the spawn works", async () => {
+      setState(search([node("o/r", 1)]));
+      const { harness, spawns, refresh } = await start({}, [REVIEWS], {
+        spawn: (n) => {
+          if (n <= 2) throw new Error("provider unavailable");
+          return { id: `thr_${n}` };
+        },
+      });
+      await refresh();
+      await queue(harness);
+      // After the first failure it is waiting for its automatic retry, and still listed.
+      const retrying = (await harness.callRpc("radar_snapshot", null)) as { autoListable: Record<string, string[]> };
+      expect(retrying.autoListable).toEqual({ rev: ["github:o/r#1"] });
+      const givenUp = (await refresh()) as unknown as { autoListable: Record<string, string[]> };
+      expect(spawns()).toHaveLength(2);
+      expect(givenUp.autoListable).toEqual({ rev: ["github:o/r#1"] });
+      const dry = await harness.runCli(["auto-review", "--lane", "rev"]);
+      expect(dry.stderr).toContain("review threads for 1 listed PR ");
+      const done = (await queue(harness)) as Snap & { autoListable: Record<string, string[]> };
+      expect(spawns()).toHaveLength(3);
+      expect(done.reviews["github:o/r#1"]).toEqual(expect.objectContaining({ threadId: "thr_3", auto: true }));
+      expect(done.autoListable).toEqual({});
+      await harness.dispose();
+    });
+
+    it("a second click while the first batch still starts queues nothing twice", async () => {
+      setState(search([1, 2, 3].map((n) => node("o/r", n))));
+      const { harness, spawns, refresh } = await start({}, [REVIEWS], {
+        spawn: (n) => new Promise((resolve) => setTimeout(() => resolve({ id: `thr_${n}` }), 60)),
+      });
+      await refresh();
+      const first = queue(harness);
+      // The first thread is being created: #2 and #3 have left the queue and have no link yet.
+      for (let i = 0; i < 100 && spawns().length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+      expect(spawns()).toHaveLength(1);
+      const during = (await harness.callRpc("radar_snapshot", null)) as { autoListable: Record<string, string[]> };
+      expect(during.autoListable).toEqual({});
+      const second = await harness.runCli(["auto-review", "--lane", "rev", "--yes", "--json"]);
+      expect(JSON.parse(second.stdout!)).toEqual({ laneId: "rev", queued: 0, keys: [], waiting: 0 });
+      await first;
+      await refresh();
+      expect(keysOf(spawns())).toEqual(["github:o/r#1", "github:o/r#2", "github:o/r#3"]);
       await harness.dispose();
     });
   });

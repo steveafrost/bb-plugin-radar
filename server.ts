@@ -280,6 +280,11 @@ const snapshotSchema = z.object({
   autoReview: z.boolean(),
   /** Lane id → item keys that "Review listed PRs" queued and that have not started yet. */
   autoQueue: z.record(z.string(), z.array(z.string())),
+  /**
+   * Lane id → keys of the listed PRs "Review listed PRs" can queue now. The panel's confirm count,
+   * the CLI preview and the queue itself all read this one set (the panel narrows it to its scope).
+   */
+  autoListable: z.record(z.string(), z.array(z.string())),
   /** Slack context: board items that public Slack threads link, by item key. */
   slack: z.object({
     enabled: z.boolean(),
@@ -1010,6 +1015,7 @@ export default async function plugin(bb: BbPluginApi) {
       hiddenCount: hiddenItems.length,
       autoReview: config.autoReview,
       autoQueue,
+      autoListable: autoListable(),
       slack: slackState(),
     };
   }
@@ -1792,7 +1798,7 @@ export default async function plugin(bb: BbPluginApi) {
   /** Handled PR keys (lowercased), mirrored from auto_review_seen. */
   const autoSeen = new Map<string, { status: AutoSeenStatus; at: string }>();
   for (const row of db.prepare("SELECT key, status, at FROM auto_review_seen").all() as { key: string; status: string; at: string }[]) {
-    autoSeen.set(row.key, { status: row.status === "retry" ? "retry" : "seen", at: row.at });
+    autoSeen.set(row.key, { status: row.status === "retry" || row.status === "started" ? row.status : "seen", at: row.at });
   }
   const putAutoSeenRows = db.transaction((keys: string[], status: AutoSeenStatus, at: string) => {
     const upsert = db.prepare("INSERT INTO auto_review_seen (key, status, at) VALUES (?, ?, ?) ON CONFLICT (key) DO UPDATE SET status = excluded.status");
@@ -1833,10 +1839,32 @@ export default async function plugin(bb: BbPluginApi) {
   }
   /** Never for something the user hid, filtered out with Focus, or already has a thread for. */
   const autoSkip = (item: RadarItem) => isHidden(item) || !visible(item) || reviews[item.key] !== undefined;
-  /** The lane's listed PRs the one-time action can still queue. */
+  const autoSeenStatuses = (): Map<string, AutoSeenStatus> => new Map([...autoSeen].map(([key, entry]) => [key, entry.status]));
+  /** Keys the running cycle took out of the queue and has not started yet: not queueable again meanwhile. */
+  const autoStarting = new Set<string>();
+  /**
+   * The lane's listed PRs the one-time action can still queue. The row's thread link is not
+   * enough to tell what was reviewed (it goes away when the thread is archived), so this also
+   * reads the durable record: a PR with a started auto review is never offered again.
+   */
   function queueableIn(lane: Lane): RadarItem[] {
     const queued = new Set(Object.values(autoQueue).flat().map(normKey));
-    return listedReviewable(results[lane.id]?.items ?? [], (item) => autoSkip(item) || queued.has(normKey(item.key)));
+    return listedReviewable(
+      results[lane.id]?.items ?? [],
+      (item) => autoSkip(item) || queued.has(normKey(item.key)) || autoStarting.has(normKey(item.key)),
+      autoSeenStatuses(),
+    );
+  }
+  /** Lane id → what `queueableIn` returns, for the panel. Empty when Auto Review is off. */
+  function autoListable(): Record<string, string[]> {
+    if (!config.autoReview) return {};
+    const listable: Record<string, string[]> = {};
+    for (const lane of lanes) {
+      if (!isReviewRequestLane(lane)) continue;
+      const keys = queueableIn(lane).map((item) => item.key);
+      if (keys.length > 0) listable[lane.id] = keys;
+    }
+    return listable;
   }
   /**
    * "Review listed PRs": queues the lane's listed, eligible PRs (only `keys` when given) and
@@ -1912,7 +1940,7 @@ export default async function plugin(bb: BbPluginApi) {
     }
     const plan = selectAutoReviews({
       lanes: ready,
-      seen: new Map([...autoSeen].map(([key, entry]) => [key, entry.status])),
+      seen: autoSeenStatuses(),
       skip: autoSkip,
     });
     setAutoSeen([...plan.baseline, ...plan.markSeen], "seen");
@@ -1932,49 +1960,23 @@ export default async function plugin(bb: BbPluginApi) {
         queue: autoQueue,
         lanes: read,
         skip: autoSkip,
+        seen: autoSeenStatuses(),
         taken: new Set(plan.spawn.map((item) => normKey(item.key))),
         budget: Math.max(0, AUTO_REVIEW_CAP - plan.spawn.length),
       });
       queuedSpawns = drain.spawn;
+      for (const item of queuedSpawns) autoStarting.add(normKey(item.key));
       autoQueue = drain.keep;
       await persistAutoQueue();
       if (drain.dropped > 0) bb.log.info(`auto review: ${drain.dropped} queued PR(s) dropped (left the lane, hidden, draft, or already has a thread)`);
       publish();
     }
-    for (const item of [...plan.spawn, ...queuedSpawns]) {
-      // Re-read each time: turning the setting off stops the cycle before its next spawn.
-      if (!config.autoReview || disposed) break;
-      const key = normKey(item.key);
-      const retried = autoSeen.get(key)?.status === "retry";
-      // Claimed before the spawn and never released on a crash: at most one thread per key,
-      // across reloads too. A started-but-unrecorded review is the cost of a crash here.
-      setAutoSeen([key], "seen");
-      if (reviews[item.key] !== undefined) continue;
-      try {
-        const target = await autoReviewTarget();
-        if (target === null) {
-          bb.log.warn(`auto review skipped ${item.key}: bb has no personal project to run it in; it will not be retried`);
-          continue;
-        }
-        // Turned off while the project was resolved: no spawn.
-        if (!config.autoReview || disposed) break;
-        const { threadId } = await spawnReview(
-          item,
-          // A retry drops the model override, in case the host refused that provider or model.
-          { ...target, prompt: reviewPrompt(item), ...modelSpawnFields(retried ? null : autoModel) },
-          { skills: autoSkills.length > 0 ? autoSkills : null, auto: true },
-        );
-        bb.log.info(`auto review started for ${item.key}: thread ${threadId}`);
-      } catch (error) {
-        if (disposed) break;
-        const message = error instanceof Error ? error.message : String(error);
-        if (retried) bb.log.warn(`auto review of ${item.key} failed again (${message}); giving up on it`);
-        else {
-          setAutoSeen([key], "retry");
-          bb.log.warn(`auto review of ${item.key} failed (${message}); it will be tried once more next refresh${autoModel !== null ? ", on the BB default model" : ""}`);
-        }
-      }
+    try {
+      await startAutoReviews([...plan.spawn, ...queuedSpawns]);
+    } finally {
+      autoStarting.clear();
     }
+
     const waiting = plan.deferred + autoQueued();
     if (waiting > 0) bb.log.info(`auto review: ${waiting} more PR(s) wait for the next refresh (${AUTO_REVIEW_CAP} per refresh)`);
     // Forget old keys only after a full read of every eligible lane, so an outage cannot
@@ -1985,6 +1987,49 @@ export default async function plugin(bb: BbPluginApi) {
       if (drop.length > 0) {
         deleteAutoSeenRows(drop);
         for (const key of drop) autoSeen.delete(key);
+      }
+    }
+  }
+
+  /** Starts the cycle's reviews in order and records each outcome in `auto_review_seen`. */
+  async function startAutoReviews(items: RadarItem[]): Promise<void> {
+    for (const item of items) {
+      // Re-read each time: turning the setting off stops the cycle before its next spawn.
+      if (!config.autoReview || disposed) break;
+      const key = normKey(item.key);
+      const retried = autoSeen.get(key)?.status === "retry";
+      // Claimed before anything awaits, so no later cycle picks the key as a new arrival.
+      setAutoSeen([key], "seen");
+      if (reviews[item.key] !== undefined) continue;
+      try {
+        const target = await autoReviewTarget();
+        if (target === null) {
+          bb.log.warn(`auto review skipped ${item.key}: bb has no personal project to run it in; it will not be retried`);
+          continue;
+        }
+        // Turned off while the project was resolved: no spawn.
+        if (!config.autoReview || disposed) break;
+        // "started" is written before the spawn and never released on a crash: at most one auto
+        // review per key, across reloads too, whatever happens to its thread or the row's link.
+        setAutoSeen([key], "started");
+        const { threadId } = await spawnReview(
+          item,
+          // A retry drops the model override, in case the host refused that provider or model.
+          { ...target, prompt: reviewPrompt(item), ...modelSpawnFields(retried ? null : autoModel) },
+          { skills: autoSkills.length > 0 ? autoSkills : null, auto: true },
+        );
+        bb.log.info(`auto review started for ${item.key}: thread ${threadId}`);
+      } catch (error) {
+        if (disposed) break;
+        const message = error instanceof Error ? error.message : String(error);
+        if (retried) {
+          // No thread exists: back to "seen", so only "Review listed PRs" can try it again.
+          setAutoSeen([key], "seen");
+          bb.log.warn(`auto review of ${item.key} failed again (${message}); giving up on it`);
+        } else {
+          setAutoSeen([key], "retry");
+          bb.log.warn(`auto review of ${item.key} failed (${message}); it will be tried once more next refresh${autoModel !== null ? ", on the BB default model" : ""}`);
+        }
       }
     }
   }
@@ -3050,7 +3095,7 @@ export default async function plugin(bb: BbPluginApi) {
             if (fetchedAt === "") await refreshAll();
             const listed = queueableIn(lane).map((item) => item.key);
             if (listed.length === 0) {
-              return { exitCode: 0, stdout: json ? JSON.stringify({ laneId, queued: 0, keys: [], waiting: autoQueued() }) : `No listed PR in ${lane.title} needs a review (drafts, hidden, Focus-filtered, queued and already-reviewed PRs are left out).` };
+              return { exitCode: 0, stdout: json ? JSON.stringify({ laneId, queued: 0, keys: [], waiting: autoQueued() }) : `No listed PR in ${lane.title} needs a review; nothing queued (drafts, hidden, Focus-filtered, queued and already-reviewed PRs are left out, also when the review thread was archived).` };
             }
             const noun = `${listed.length} listed PR${listed.length === 1 ? "" : "s"}`;
             if (!rest.includes("--yes")) {

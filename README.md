@@ -75,6 +75,12 @@ shows whatever is current.
     turning Auto Review off empties it. From the CLI:
     `bb radar auto-review --lane <lane-id> --yes` (without `--yes` it prints
     what it would queue).
+  - A PR whose auto review already started is never offered or queued again,
+    also after you archive or delete that thread and after a plugin reload.
+    The count in the heading, the CLI preview and the CLI result use the same
+    list; when it is empty the CLI says so and queues nothing. A PR whose
+    spawn failed is still offered. The row's Review button still starts a
+    manual review for any PR.
   - A row whose review thread was started by Auto Review shows a small
     **auto review** chip; a row that waits in the queue shows **review queued**.
   - Not reviewed: drafts (they start once ready), PRs you hid or that Focus

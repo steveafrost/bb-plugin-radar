@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   AUTO_REVIEW_CAP,
+  autoReviewStarted,
   autoReviewable,
   listedReviewable,
   modelSpawnFields,
@@ -186,6 +187,11 @@ describe("selectAutoReviews", () => {
     expect(plan.spawn.map((item) => item.key)).toEqual(["github:o/r#1"]);
     expect(plan.markSeen).toEqual([]);
   });
+  it("never starts a key whose auto review was started, also with its thread link gone", () => {
+    const plan = select([{ baselineAt: BASE, items: [pr(1), pr(2)] }], [["github:o/r#1", "started"]]);
+    expect(plan.spawn.map((item) => item.key)).toEqual(["github:o/r#2"]);
+    expect(plan.markSeen).toEqual([]);
+  });
 });
 
 describe("pruneAutoSeen", () => {
@@ -205,20 +211,41 @@ describe("pruneAutoSeen", () => {
 describe("Review listed PRs", () => {
   const item = (n: number, extra: Partial<AutoCandidate> = {}): AutoCandidate => ({ key: `github:o/r#${n}`, kind: "pr", source: "github", draft: false, updatedAt: "", ...extra });
   const never = () => false;
+  const NONE = new Map<string, AutoSeenStatus>();
 
   it("lists live PRs only: no drafts, issues, Gitstream PRs, skipped items or duplicates", () => {
     const items = [item(1), item(2, { draft: true }), item(3, { kind: "issue" }), item(4, { source: "gitstream" }), item(5), item(6, { source: "delta", key: "delta:a/m#6" }), item(1)];
-    expect(listedReviewable(items, (candidate) => candidate.key === "github:o/r#5").map((candidate) => candidate.key)).toEqual(["github:o/r#1", "delta:a/m#6"]);
-    expect(listedReviewable([], never)).toEqual([]);
+    expect(listedReviewable(items, (candidate) => candidate.key === "github:o/r#5", NONE).map((candidate) => candidate.key)).toEqual(["github:o/r#1", "delta:a/m#6"]);
+    expect(listedReviewable([], never, NONE)).toEqual([]);
+  });
+
+  it("leaves out a PR whose auto review was started, whatever the skip rule says; failed and baselined ones stay", () => {
+    const seen = new Map<string, AutoSeenStatus>([["github:o/r#1", "started"], ["github:o/r#2", "seen"], ["github:o/r#3", "retry"]]);
+    const items = [item(1, { key: "GitHub:O/R#1" }), item(2), item(3), item(4)];
+    expect(listedReviewable(items, never, seen).map((candidate) => candidate.key)).toEqual(["github:o/r#2", "github:o/r#3", "github:o/r#4"]);
+    expect(autoReviewStarted(seen, "GITHUB:o/r#1")).toBe(true);
+    expect(autoReviewStarted(seen, "github:o/r#2")).toBe(false);
+    expect(autoReviewStarted(seen, "github:o/r#3")).toBe(false);
+    expect(autoReviewStarted(seen, "github:o/r#9")).toBe(false);
+  });
+
+  it("drops a queued PR whose auto review was started meanwhile", () => {
+    const plan = planAutoQueue({
+      queue: { rev: ["github:o/r#1", "github:o/r#2"] },
+      lanes: new Map([["rev", { complete: true, items: [item(1), item(2)] }]]),
+      skip: never, seen: new Map<string, AutoSeenStatus>([["github:o/r#1", "started"]]), taken: new Set(), budget: 3,
+    });
+    expect(plan.spawn.map((entry) => entry.key)).toEqual(["github:o/r#2"]);
+    expect(plan.dropped).toBe(1);
   });
 
   it("starts up to the budget and keeps the rest queued in order", () => {
     const items = [1, 2, 3, 4, 5].map((n) => item(n));
-    const plan = planAutoQueue({ queue: { rev: items.map((entry) => entry.key) }, lanes: new Map([["rev", { complete: true, items }]]), skip: never, taken: new Set(), budget: 3 });
+    const plan = planAutoQueue({ queue: { rev: items.map((entry) => entry.key) }, lanes: new Map([["rev", { complete: true, items }]]), skip: never, seen: NONE, taken: new Set(), budget: 3 });
     expect(plan.spawn.map((entry) => entry.key)).toEqual(["github:o/r#1", "github:o/r#2", "github:o/r#3"]);
     expect(plan.keep).toEqual({ rev: ["github:o/r#4", "github:o/r#5"] });
     expect(plan.dropped).toBe(0);
-    const none = planAutoQueue({ queue: plan.keep, lanes: new Map([["rev", { complete: true, items }]]), skip: never, taken: new Set(), budget: 0 });
+    const none = planAutoQueue({ queue: plan.keep, lanes: new Map([["rev", { complete: true, items }]]), skip: never, seen: NONE, taken: new Set(), budget: 0 });
     expect(none.spawn).toEqual([]);
     expect(none.keep).toEqual(plan.keep);
   });
@@ -229,6 +256,7 @@ describe("Review listed PRs", () => {
       queue: { rev: ["github:o/r#1", "github:o/r#2", "github:o/r#3", "github:o/r#4", "GitHub:o/r#5"] },
       lanes: new Map([["rev", { complete: true, items }]]),
       skip: (candidate) => candidate.key === "github:o/r#3",
+      seen: NONE,
       taken: new Set(["github:o/r#4"]),
       budget: 3,
     });
@@ -238,7 +266,7 @@ describe("Review listed PRs", () => {
   });
 
   it("keeps a missing PR after a partial read, and drops the queue of a lane that is gone", () => {
-    const partial = planAutoQueue({ queue: { rev: ["github:o/r#1"], gone: ["github:o/r#9"] }, lanes: new Map([["rev", { complete: false, items: [] }]]), skip: never, taken: new Set(), budget: 3 });
+    const partial = planAutoQueue({ queue: { rev: ["github:o/r#1"], gone: ["github:o/r#9"] }, lanes: new Map([["rev", { complete: false, items: [] }]]), skip: never, seen: NONE, taken: new Set(), budget: 3 });
     expect(partial.keep).toEqual({ rev: ["github:o/r#1"] });
     expect(partial.spawn).toEqual([]);
     expect(partial.dropped).toBe(1);
@@ -248,7 +276,7 @@ describe("Review listed PRs", () => {
     const plan = planAutoQueue({
       queue: { a: ["github:o/r#1"], b: ["github:o/r#1", "github:o/r#2"] },
       lanes: new Map([["a", { complete: true, items: [item(1)] }], ["b", { complete: true, items: [item(1), item(2)] }]]),
-      skip: never, taken: new Set(), budget: 3,
+      skip: never, seen: NONE, taken: new Set(), budget: 3,
     });
     expect(plan.spawn.map((entry) => entry.key)).toEqual(["github:o/r#1", "github:o/r#2"]);
     expect(plan.keep).toEqual({});

@@ -38,7 +38,6 @@ import { summarizeLane } from "./lane-summary";
 import { draftCategory, draftInferredCategory, fromDraft, gitstreamScoped, pickCategory, toDraft, type Draft, type ListKey } from "./lane-draft";
 import { applyPending, type PendingOp } from "./optimistic";
 import { createEscapeStack } from "./escape";
-import { listedReviewable } from "./auto-review";
 import { normKey } from "./hidden";
 import "./app.css";
 
@@ -61,6 +60,12 @@ function useEscape(active: boolean, handler: () => void) {
 
 const LANE_PREVIEW = 8;
 const NO_KEYS: readonly string[] = [];
+/** The server's queueable keys for a lane (`autoListable`), narrowed to the items the panel shows in its scope. */
+function listableIn(listable: readonly string[] | undefined, shown: readonly { key: string }[]): readonly string[] {
+  if (listable === undefined || listable.length === 0) return NO_KEYS;
+  const inView = new Set(shown.map((item) => item.key));
+  return listable.filter((key) => inView.has(key));
+}
 
 function relative(stamp: string): string {
   const time = Date.parse(stamp);
@@ -1018,7 +1023,7 @@ function LaneCard({
   autoReview: boolean;
   /** PRs of this lane that Review listed PRs queued and that have not started yet. */
   queued: number;
-  /** Keys of the listed PRs the one-time action can queue: live PRs, not drafts, no thread, not queued. */
+  /** Keys of the listed PRs the one-time action can queue: live PRs, not drafts, no thread, not queued, no auto review started before. */
   listed: readonly string[];
   /** Queues `keys` for auto review; false when the server refused. */
   onReviewListed: (keys: string[]) => Promise<boolean>;
@@ -1953,10 +1958,7 @@ function RadarPage({ subPath }: PluginNavPanelProps) {
             queued={snapshot?.autoQueue?.[lane.id]?.length ?? 0}
             listed={
               snapshot?.autoReview === true && isReviewRequestLane(lane)
-                ? listedReviewable(
-                    (snapshot.results[lane.id]?.items ?? []).filter(inScope),
-                    (item) => snapshot.reviews[item.key] !== undefined || queuedKeys.has(normKey(item.key)),
-                  ).map((item) => item.key)
+                ? listableIn(snapshot.autoListable?.[lane.id], (snapshot.results[lane.id]?.items ?? []).filter(inScope))
                 : NO_KEYS
             }
             onReviewListed={async (keys) => (await mutate(rpc.call("radar_auto_review_queue", { laneId: lane.id, keys }))) !== null}

@@ -100,7 +100,24 @@ export function autoReviewable(item: { kind: "pr" | "issue"; source: Source }): 
   return item.kind === "pr" && (item.source === "github" || item.source === "delta");
 }
 
-export type AutoSeenStatus = "seen" | "retry";
+/**
+ * What Radar remembers about a PR key, in the `auto_review_seen` table.
+ *
+ * - "seen": handled without a thread (listed at the baseline, hidden, outside the focus, reviewed
+ *   by hand, or given up on). A new-arrival review never starts for it; "Review listed PRs" still can.
+ * - "retry": its one spawn failed; the next cycle tries it once more.
+ * - "started": Radar started an auto review thread for it. Nothing automatic starts another,
+ *   also after that thread is archived or deleted and the row's link is gone.
+ */
+export type AutoSeenStatus = "seen" | "retry" | "started";
+
+/**
+ * The one "already auto-reviewed" check, shared by new arrivals, "Review listed PRs" and its
+ * queue. It reads the durable record, not the row's thread link, which goes away with the thread.
+ */
+export function autoReviewStarted(seen: ReadonlyMap<string, AutoSeenStatus>, key: string): boolean {
+  return seen.get(normKey(key)) === "started";
+}
 
 /**
  * What one cycle does with the items of the eligible lanes.
@@ -135,7 +152,7 @@ export function selectAutoReviews<T extends AutoCandidate>(input: {
       if (!autoReviewable(item)) continue;
       const key = normKey(item.key);
       const status = input.seen.get(key);
-      if (status === "seen" || baseline.has(key) || markSeen.has(key) || picked.has(key)) continue;
+      if (status === "seen" || autoReviewStarted(input.seen, key) || baseline.has(key) || markSeen.has(key) || picked.has(key)) continue;
       if (input.skip(item)) {
         markSeen.add(key);
         continue;
@@ -157,12 +174,14 @@ export function selectAutoReviews<T extends AutoCandidate>(input: {
 
 /**
  * "Review listed PRs": what a lane's one-time action may queue. Live PRs that are not drafts
- * and that `skip` does not rule out (hidden, outside the focus, already has a thread, already queued).
+ * and that `skip` does not rule out (hidden, outside the focus, already has a thread, already
+ * queued), and for which `seen` records no started auto review. A PR whose spawn failed
+ * ("retry", or given up on) stays in.
  */
-export function listedReviewable<T extends AutoCandidate>(items: readonly T[], skip: (item: T) => boolean): T[] {
+export function listedReviewable<T extends AutoCandidate>(items: readonly T[], skip: (item: T) => boolean, seen: ReadonlyMap<string, AutoSeenStatus>): T[] {
   const picked = new Map<string, T>();
   for (const item of items) {
-    if (!autoReviewable(item) || item.draft || skip(item)) continue;
+    if (!autoReviewable(item) || item.draft || autoReviewStarted(seen, item.key) || skip(item)) continue;
     if (!picked.has(normKey(item.key))) picked.set(normKey(item.key), item);
   }
   return [...picked.values()];
@@ -175,13 +194,15 @@ export function listedReviewable<T extends AutoCandidate>(items: readonly T[], s
  * - A key whose PR left the lane is dropped, but only after a full read of the lane: a failed
  *   or partial read keeps it for the next cycle.
  * - A key whose PR is now a draft, or that `skip` rules out (hidden, outside the focus, has a
- *   thread from a manual review), is dropped. So is one that starts in this cycle anyway (`taken`).
+ *   thread from a manual review), is dropped. So is one that starts in this cycle anyway (`taken`)
+ *   and one whose auto review `seen` records as started.
  * - Up to `budget` of the rest start now; the others stay queued, in order.
  */
 export function planAutoQueue<T extends AutoCandidate>(input: {
   queue: Readonly<Record<string, readonly string[]>>;
   lanes: ReadonlyMap<string, { complete: boolean; items: readonly T[] }>;
   skip: (item: T) => boolean;
+  seen: ReadonlyMap<string, AutoSeenStatus>;
   taken: ReadonlySet<string>;
   budget: number;
 }): { spawn: T[]; keep: Record<string, string[]>; dropped: number } {
@@ -200,7 +221,7 @@ export function planAutoQueue<T extends AutoCandidate>(input: {
     for (const raw of keys) {
       const key = normKey(raw);
       const item = byKey.get(key);
-      if (handled.has(key)) dropped++;
+      if (handled.has(key) || autoReviewStarted(input.seen, key)) dropped++;
       else if (item === undefined) {
         if (lane.complete) dropped++;
         else rest.push(raw);
