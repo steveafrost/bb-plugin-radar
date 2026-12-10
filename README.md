@@ -59,9 +59,24 @@ shows whatever is current.
   - Lanes: those whose query has a positive `review-requested:`,
     `user-review-requested:` or `team-review-requested:`. `reviewed-by:` lanes
     and Gitstream history do not count.
-  - The backlog is never reviewed. When you turn it on, add or edit a lane, or
-    Radar starts with no stored state, the PRs already listed are only
+  - The backlog is never reviewed by itself. When you turn it on, add or edit a
+    lane, or Radar starts with no stored state, the PRs already listed are only
     recorded. A lane is recorded after a full read of its hosts.
+  - **Review listed PRs** reviews that backlog once, when you ask. While Auto
+    Review is on, the heading tools of each review-requested lane show this
+    button when a listed PR has no review thread. It asks
+    "Start reviews for N listed PRs?" in the heading, then queues those PRs:
+    GitHub and Delta PRs that are not drafts, not hidden, not filtered out by
+    Focus and have no thread. The first 3 start at once, the rest 3 per refresh,
+    through the same path as any auto review. The chip reads
+    **Auto review · N queued** until the queue is empty. A queued PR that
+    leaves the lane, is hidden, becomes a draft or gets a manual review before
+    its turn is dropped. The queue survives a refresh and a plugin reload;
+    turning Auto Review off empties it. From the CLI:
+    `bb radar auto-review --lane <lane-id> --yes` (without `--yes` it prints
+    what it would queue).
+  - A row whose review thread was started by Auto Review shows a small
+    **auto review** chip; a row that waits in the queue shows **review queued**.
   - Not reviewed: drafts (they start once ready), PRs you hid or that Focus
     filters out, PRs that already have a thread, and an old PR that slides into
     a full lane as others leave (last updated before the lane was recorded).
@@ -170,7 +185,7 @@ Radar needs `gh` signed in on the bb host. Everything else is in
 | `draftNotes` | Plain-words context for the drafter: which repos live where, team names, label conventions. |
 | `maxAgeDays`, `refreshSeconds` | Hide items not updated in N days (default 60, 0 = no limit); poll interval (min 30s). |
 | `reviewSection`, `reviewSkill`, `gitstreamReviewSkill`, `triageSkill` | Thread section for Radar threads, and an installed skill to invoke per kind. |
-| `autoReview`, `autoReviewSkills`, `autoReviewModel` | Auto Review: start a review thread for each PR that newly appears in a review-requested lane (default off); the skills to use (comma-separated, empty = `reviewSkill`); the model as `provider/model [reasoning]` (empty = BB default). |
+| `autoReview`, `autoReviewSkills`, `autoReviewModel` | Auto Review: start a review thread for each PR that newly appears in a review-requested lane (default off; PRs already listed start only through **Review listed PRs**); the skills to use (comma-separated, empty = `reviewSkill`); the model as `provider/model [reasoning]` (empty = BB default). |
 | `slackMcpUrl`, `slackTokenCommand`, `slackSweepMinutes` | Slack context: an MCP endpoint exposing `slack_search_public` and `slack_read_thread` (https), a command that prints its bearer token (run without a shell; last line wins), and the sweep interval (default 30, min 10). Both of the first two set = on. At Shopify: `https://tool-gateway.shopify.io/mcp` and `dev tokens get tool_gateway/personal`. |
 
 Example for a monorepo on Delta:

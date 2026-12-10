@@ -156,6 +156,69 @@ export function selectAutoReviews<T extends AutoCandidate>(input: {
 }
 
 /**
+ * "Review listed PRs": what a lane's one-time action may queue. Live PRs that are not drafts
+ * and that `skip` does not rule out (hidden, outside the focus, already has a thread, already queued).
+ */
+export function listedReviewable<T extends AutoCandidate>(items: readonly T[], skip: (item: T) => boolean): T[] {
+  const picked = new Map<string, T>();
+  for (const item of items) {
+    if (!autoReviewable(item) || item.draft || skip(item)) continue;
+    if (!picked.has(normKey(item.key))) picked.set(normKey(item.key), item);
+  }
+  return [...picked.values()];
+}
+
+/**
+ * One cycle's share of the queues that "Review listed PRs" filled (lane id → item keys, in order).
+ *
+ * - A queue whose lane is gone or no longer eligible (`lanes` has no entry) is dropped.
+ * - A key whose PR left the lane is dropped, but only after a full read of the lane: a failed
+ *   or partial read keeps it for the next cycle.
+ * - A key whose PR is now a draft, or that `skip` rules out (hidden, outside the focus, has a
+ *   thread from a manual review), is dropped. So is one that starts in this cycle anyway (`taken`).
+ * - Up to `budget` of the rest start now; the others stay queued, in order.
+ */
+export function planAutoQueue<T extends AutoCandidate>(input: {
+  queue: Readonly<Record<string, readonly string[]>>;
+  lanes: ReadonlyMap<string, { complete: boolean; items: readonly T[] }>;
+  skip: (item: T) => boolean;
+  taken: ReadonlySet<string>;
+  budget: number;
+}): { spawn: T[]; keep: Record<string, string[]>; dropped: number } {
+  const spawn: T[] = [];
+  const keep: Record<string, string[]> = {};
+  const handled = new Set(input.taken);
+  let dropped = 0;
+  for (const [laneId, keys] of Object.entries(input.queue)) {
+    const lane = input.lanes.get(laneId);
+    if (lane === undefined) {
+      dropped += keys.length;
+      continue;
+    }
+    const byKey = new Map(lane.items.map((item) => [normKey(item.key), item]));
+    const rest: string[] = [];
+    for (const raw of keys) {
+      const key = normKey(raw);
+      const item = byKey.get(key);
+      if (handled.has(key)) dropped++;
+      else if (item === undefined) {
+        if (lane.complete) dropped++;
+        else rest.push(raw);
+      } else if (!autoReviewable(item) || item.draft || input.skip(item)) dropped++;
+      else if (spawn.length < input.budget) {
+        spawn.push(item);
+        handled.add(key);
+      } else {
+        rest.push(raw);
+        handled.add(key);
+      }
+    }
+    if (rest.length > 0) keep[laneId] = rest;
+  }
+  return { spawn, keep, dropped };
+}
+
+/**
  * Keys to forget: recorded more than `staleDays` ago and now in no eligible lane, then the
  * oldest absent ones over `max`. A key still on the board is never dropped, so it cannot start a second review.
  */

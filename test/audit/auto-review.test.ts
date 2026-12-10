@@ -356,4 +356,171 @@ describe("audit: auto review", () => {
     expect(await bb.storage.kv.get("reviewProjects")).toEqual({ "o/r": "proj_or" });
     await harness.dispose();
   });
+
+  describe("Review listed PRs", () => {
+    type Snap = { reviews: Record<string, { threadId: string; auto?: boolean }>; autoQueue: Record<string, string[]> };
+    const five = () => [1, 2, 3, 4, 5].map((n) => node("o/r", n));
+    const queue = (harness: { callRpc(name: string, input: unknown): Promise<unknown> }, laneId = "rev", keys?: string[]) =>
+      harness.callRpc("radar_auto_review_queue", { laneId, ...(keys === undefined ? {} : { keys }) }) as Promise<Snap>;
+    const keysOf = (requests: SpawnArgs[]) => requests.map((request) => request.pluginMetadata.itemKey);
+
+    it("starts nothing on enable; the action starts 3 at once and drains the rest over refreshes", async () => {
+      setState(search(five()));
+      const { harness, spawns, refresh } = await start({ autoReview: false }, [REVIEWS]);
+      await refresh();
+      await harness.setSettings({ autoReview: true });
+      const idle = (await refresh()) as unknown as Snap;
+      await refresh();
+      expect(spawns()).toHaveLength(0);
+      expect(idle.autoQueue).toEqual({});
+
+      const first = await queue(harness);
+      expect(spawns()).toHaveLength(3);
+      expect(first.autoQueue).toEqual({ rev: ["github:o/r#4", "github:o/r#5"] });
+      expect((await harness.runCli(["status"])).stdout).toContain("auto review: ON for rev · 2 queued");
+      // The same spawn path as an auto review, and the link says it was automatic.
+      const request = spawns()[0]!;
+      expect(request.projectId).toBe("proj_personal");
+      expect(request.environment).toEqual({ type: "host", workspace: { type: "personal" } });
+      expect(request.sectionId).toBe("sec_reviews");
+      expect(request.pluginMetadata).toEqual(expect.objectContaining({ itemKey: "github:o/r#1", action: "review", auto: true }));
+      expect(first.reviews["github:o/r#1"]).toEqual(expect.objectContaining({ threadId: "thr_1", auto: true }));
+
+      const second = (await refresh()) as unknown as Snap;
+      expect(spawns()).toHaveLength(5);
+      expect(second.autoQueue).toEqual({});
+      expect((await harness.runCli(["status"])).stdout).not.toContain("queued");
+      // Nothing is queued twice: the action has nothing left, and more refreshes start nothing.
+      await queue(harness);
+      await refresh();
+      expect(spawns()).toHaveLength(5);
+      expect(new Set(keysOf(spawns())).size).toBe(5);
+      await harness.dispose();
+    });
+
+    it("queues only eligible PRs: no drafts, issues, hidden items, or PRs that already have a thread", async () => {
+      setState(search([node("o/r", 1), node("o/r", 2, { isDraft: true }), node("o/r", 3, { __typename: "Issue" }), node("o/r", 4), node("o/r", 5), node("o/r", 6)]));
+      const { harness, spawns, refresh } = await start({}, [REVIEWS, lane("done", "is:open is:pr reviewed-by:@me")]);
+      await refresh();
+      await harness.callRpc("radar_hide_item", { key: "github:o/r#4" });
+      await harness.callRpc("radar_review_start", {
+        key: "github:o/r#5",
+        request: { projectId: "proj_or", environment: { type: "project-default" }, input: [{ type: "text", text: "Review it", mentions: [] }] },
+      });
+      // Only the keys the panel confirmed are queued, and only those still eligible.
+      const snap = await queue(harness, "rev", ["github:o/r#1", "github:o/r#2", "github:o/r#4", "github:o/r#5", "github:x/y#9"]);
+      expect(keysOf(spawns().filter((request) => request.pluginMetadata.auto === true))).toEqual(["github:o/r#1"]);
+      expect(snap.autoQueue).toEqual({});
+      // The manual review's link is not marked automatic.
+      expect(snap.reviews["github:o/r#5"]!.auto).toBeUndefined();
+      await queue(harness);
+      expect(keysOf(spawns().filter((request) => request.pluginMetadata.auto === true))).toEqual(["github:o/r#1", "github:o/r#6"]);
+      // Not for a lane Auto Review does not cover, an unknown lane, or with the setting off.
+      await expect(queue(harness, "done")).rejects.toThrow(/does not cover/);
+      await expect(queue(harness, "nope")).rejects.toThrow(/No lane/);
+      await harness.setSettings({ autoReview: false });
+      await expect(queue(harness)).rejects.toThrow(/Auto Review is off/);
+      await harness.dispose();
+    });
+
+    it("drops a queued PR that leaves the lane, is hidden, or gets a manual review before its turn", async () => {
+      setState(search([1, 2, 3, 4, 5, 6, 7].map((n) => node("o/r", n))));
+      const { harness, spawns, refresh } = await start({}, [REVIEWS]);
+      await refresh();
+      const first = await queue(harness);
+      expect(first.autoQueue).toEqual({ rev: ["github:o/r#4", "github:o/r#5", "github:o/r#6", "github:o/r#7"] });
+      // #4 leaves the lane, #5 is hidden, #6 gets a manual review; only #7 is left to start.
+      await harness.callRpc("radar_hide_item", { key: "github:o/r#5" });
+      await harness.callRpc("radar_review_start", {
+        key: "github:o/r#6",
+        request: { projectId: "proj_or", environment: { type: "project-default" }, input: [{ type: "text", text: "Review it", mentions: [] }] },
+      });
+      setState(search([1, 2, 3, 5, 6, 7].map((n) => node("o/r", n))));
+      const next = (await refresh()) as unknown as Snap;
+      expect(next.autoQueue).toEqual({});
+      expect(keysOf(spawns().filter((request) => request.pluginMetadata.auto === true))).toEqual(["github:o/r#1", "github:o/r#2", "github:o/r#3", "github:o/r#7"]);
+      // #4 comes back: it was dropped, and it is backlog, so nothing starts.
+      setState(search([1, 2, 3, 4, 5, 6, 7].map((n) => node("o/r", n))));
+      await refresh();
+      expect(spawns()).toHaveLength(5);
+      await harness.dispose();
+    });
+
+    it("keeps the queue over a plugin reload and starts no second thread", async () => {
+      setState(search(five()));
+      const first = await start({}, [REVIEWS]);
+      await first.refresh();
+      await queue(first.harness);
+      expect(first.spawns()).toHaveLength(3);
+      expect(await first.bb.storage.kv.get("autoReviewQueue")).toEqual({ rev: ["github:o/r#4", "github:o/r#5"] });
+      const { default: plugin } = await import("../../server");
+      const next = await first.harness.reload(plugin);
+      const loaded = (await next.harness.callRpc("radar_snapshot", null)) as Snap;
+      expect(loaded.autoQueue).toEqual({ rev: ["github:o/r#4", "github:o/r#5"] });
+      await next.harness.callRpc("radar_refresh", null);
+      await next.harness.callRpc("radar_refresh", null);
+      expect(next.harness.sdk.callsTo("threads.spawn").map((args) => (args[0] as SpawnArgs).pluginMetadata.itemKey)).toEqual(["github:o/r#4", "github:o/r#5"]);
+      expect(await next.bb.storage.kv.get("autoReviewQueue")).toEqual({});
+      await next.harness.dispose();
+    });
+
+    it("shares the cap with new arrivals, and turning Auto Review off empties the queue", async () => {
+      setState(search(five()));
+      const { bb, harness, spawns, refresh } = await start({}, [REVIEWS]);
+      await refresh();
+      await queue(harness);
+      // Two new PRs arrive: they go first, and one queued PR fills the cap of 3.
+      setState(search([node("o/r", 8), node("o/r", 9), ...five()]));
+      const snap = (await refresh()) as unknown as Snap;
+      expect(keysOf(spawns()).slice(3)).toEqual(["github:o/r#8", "github:o/r#9", "github:o/r#4"]);
+      expect(snap.autoQueue).toEqual({ rev: ["github:o/r#5"] });
+      await harness.setSettings({ autoReview: false });
+      await harness.setSettings({ autoReview: true });
+      await refresh();
+      await refresh();
+      expect(spawns()).toHaveLength(6);
+      expect(await bb.storage.kv.get("autoReviewQueue")).toEqual({});
+      await harness.dispose();
+    });
+
+    it("a failed queued spawn follows the retry rule: once more on the next refresh, then dropped", async () => {
+      setState(search([node("o/r", 1)]));
+      const { harness, spawns, refresh } = await start({}, [REVIEWS], {
+        spawn: () => {
+          throw new Error("provider unavailable");
+        },
+      });
+      await refresh();
+      const snap = await queue(harness);
+      expect(spawns()).toHaveLength(1);
+      expect(snap.autoQueue).toEqual({});
+      await refresh();
+      expect(spawns()).toHaveLength(2);
+      await refresh();
+      await refresh();
+      expect(spawns()).toHaveLength(2);
+      await harness.dispose();
+    });
+
+    it("bb radar auto-review needs --yes, names what it queues, and reports the queue", async () => {
+      setState(search(five()));
+      const { harness, spawns, refresh } = await start({}, [REVIEWS]);
+      await refresh();
+      const dry = await harness.runCli(["auto-review", "--lane", "rev"]);
+      expect(dry.exitCode).toBe(1);
+      expect(dry.stderr).toContain("review threads for 5 listed PRs");
+      expect(dry.stderr).toContain("github:o/r#5");
+      expect(spawns()).toHaveLength(0);
+      const run = await harness.runCli(["auto-review", "--lane", "rev", "--yes", "--json"]);
+      expect(run.exitCode).toBe(0);
+      expect(JSON.parse(run.stdout!)).toEqual(expect.objectContaining({ laneId: "rev", queued: 5, waiting: 2 }));
+      expect(spawns()).toHaveLength(3);
+      await refresh();
+      const again = await harness.runCli(["auto-review", "--lane", "rev", "--yes"]);
+      expect(again.stdout).toContain("No listed PR");
+      expect((await harness.runCli(["auto-review"])).exitCode).toBe(1);
+      expect((await harness.runCli(["auto-review", "--lane", "nope", "--yes"])).stderr).toContain("No lane");
+      await harness.dispose();
+    });
+  });
 });

@@ -32,6 +32,8 @@ const PATHS: Record<string, string[]> = {
   external: ["M15 3h6v6", "M10 14 21 3", "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"],
   // lucide git-pull-request-arrow: rebase onto base.
   rebase: ["M5 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6z", "M5 9v12", "M19 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6z", "m15 9-3-3 3-3", "M12 6h5a2 2 0 0 1 2 2v7"],
+  // lucide list-checks: review the PRs already listed in a lane.
+  listChecks: ["m3 17 2 2 4-4", "m3 7 2 2 4-4", "M13 6h8", "M13 12h8", "M13 18h8"],
   scope: ["M22 3H2l8 9.5V19l4 2v-8.5z"],
   // lucide scan-eye: the Reviews view.
   review: [

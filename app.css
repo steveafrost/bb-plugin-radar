@@ -311,6 +311,7 @@
   transition: opacity 120ms;
 }
 .radar-lane:hover .radar-lane__tools,
+.radar-lane__tools[data-active],
 .radar-lane__tools:focus-within {
   opacity: 1;
 }

@@ -11,6 +11,9 @@ Notable changes to Radar, newest first. Source releases are tagged `vX.Y.Z`.
 - An auto review always runs in BB's personal project with a personal workspace, never in the project matched to the repo. The agent reads the PR with `gh` / `dt` and has no checkout, so no worktree is prepared. Without a personal project the PR is skipped. The manual Review action still uses the project picked in the composer.
 - `autoReviewSkills` sets the skills auto reviews use (comma-separated; empty = `reviewSkill`). `autoReviewModel` sets the model as `provider/model` with an optional reasoning level (empty = BB default); a malformed value is logged and ignored.
 - A failed auto spawn does not fail the lane refresh. Radar tries it once more on the next refresh, on the BB default model, then drops it.
+- **Review listed PRs**: a one-time action for the PRs already listed. While Auto Review is on, the heading tools of a review-requested lane show the button when a listed PR has no review thread. It asks "Start reviews for N listed PRs?" in the heading, then queues the lane's GitHub and Delta PRs that are not drafts, not hidden, not filtered out by Focus and have no thread. The first 3 start at once and the rest 3 per refresh, through the same path as any auto review. Turning Auto Review on still starts nothing by itself.
+- The queue survives a refresh and a plugin reload, never starts a second thread for a PR, and drops a PR that leaves the lane, is hidden, becomes a draft or gets a manual review before its turn. Turning Auto Review off empties it. The lane chip reads **Auto review · N queued** and `bb radar status` prints the queued count. CLI: `bb radar auto-review --lane <id> --yes`.
+- A row whose review thread was started by Auto Review shows a small **auto review** chip, and a queued row shows **review queued**.
 
 ### Fixed
 
