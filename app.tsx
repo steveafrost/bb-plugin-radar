@@ -15,7 +15,7 @@ import type { DraftResult, HiddenEntry, Lane, LaneResult, RadarItem, RadarSnapsh
 import type { ExperimentalBadge, NewThreadComposerProps, PluginNavPanelProps } from "@get-bb/plugin-sdk/app";
 import type { AiOverride } from "./ai";
 import type { ExperimentalProviderModelPickerValue } from "@get-bb/plugin-sdk/app";
-import { CATEGORY_LABEL, enabledSources, itemInView, laneInView, moveInView, SOURCE_LABEL, SOURCES, viewFrom, VIEWS, type Category, type Source, type View } from "./lanes";
+import { CATEGORY_LABEL, enabledSources, isReviewRequestLane, itemInView, laneInView, moveInView, SOURCE_LABEL, SOURCES, viewFrom, VIEWS, type Category, type Source, type View } from "./lanes";
 
 const sourceHint = (source: Source): string => {
   const { gitstream, delta } = hosts();
@@ -38,6 +38,7 @@ import { summarizeLane } from "./lane-summary";
 import { draftCategory, draftInferredCategory, fromDraft, gitstreamScoped, pickCategory, toDraft, type Draft, type ListKey } from "./lane-draft";
 import { applyPending, type PendingOp } from "./optimistic";
 import { createEscapeStack } from "./escape";
+import { normKey } from "./hidden";
 import "./app.css";
 
 const escapes = createEscapeStack();
@@ -58,6 +59,13 @@ function useEscape(active: boolean, handler: () => void) {
 }
 
 const LANE_PREVIEW = 8;
+const NO_KEYS: readonly string[] = [];
+/** The server's queueable keys for a lane (`autoListable`), narrowed to the items the panel shows in its scope. */
+function listableIn(listable: readonly string[] | undefined, shown: readonly { key: string }[]): readonly string[] {
+  if (listable === undefined || listable.length === 0) return NO_KEYS;
+  const inView = new Set(shown.map((item) => item.key));
+  return listable.filter((key) => inView.has(key));
+}
 
 function relative(stamp: string): string {
   const time = Date.parse(stamp);
@@ -242,6 +250,8 @@ const useTrackBoxOpen = () => useSyncExternalStore(trackBox.subscribe, trackBox.
 /** Present inside lanes only; draft previews have no review action. */
 const ReviewActions = createContext<{
   threadFor: (key: string) => string | undefined;
+  /** "started": Auto Review started the row's thread. "queued": Review listed PRs queued the PR. */
+  autoState: (key: string) => "started" | "queued" | null;
   review: (item: RadarItem) => void;
   acknowledge: (item: RadarItem) => void;
   hide: (item: RadarItem) => void;
@@ -549,6 +559,7 @@ function ItemRow({ item }: { item: RadarItem }) {
   const labels = displayLabels(item.labels);
   const actions = useContext(ReviewActions);
   const threadId = actions?.threadFor(item.key);
+  const auto = actions?.autoState(item.key) ?? null;
   const [rebaseActive, setRebaseActive] = useState(false);
   const showRebase = actions !== null && canRebase(item, actions.viewer);
   return (
@@ -567,6 +578,15 @@ function ItemRow({ item }: { item: RadarItem }) {
           {item.source !== "github" ? <span className="radar-chip radar-chip--muted">{SOURCE_LABEL[item.source]}</span> : null}
           <span>{shortAuthor(item.author)}</span>
           {item.draft ? <span className="radar-chip radar-chip--muted">draft</span> : null}
+          {auto === "started" ? (
+            <span className="radar-chip radar-chip--muted" title="Auto Review started the review thread for this PR. Open it with the Open thread action.">
+              auto review
+            </span>
+          ) : auto === "queued" ? (
+            <span className="radar-chip radar-chip--muted" title="Queued by Review listed PRs. Its review thread starts on a coming refresh, 3 per refresh.">
+              review queued
+            </span>
+          ) : null}
           {labels.map((label) => (
             <span key={label} className="radar-chip">
               {label}
@@ -985,6 +1005,10 @@ function LaneCard({
   hidden,
   otherKind,
   view,
+  autoReview,
+  queued,
+  listed,
+  onReviewListed,
   first,
   last,
   onToggle,
@@ -995,6 +1019,14 @@ function LaneCard({
   onRefresh,
 }: {
   lane: Lane;
+  /** Auto Review is on and this lane lists review requests: new PRs here start a review thread. */
+  autoReview: boolean;
+  /** PRs of this lane that Review listed PRs queued and that have not started yet. */
+  queued: number;
+  /** Keys of the listed PRs the one-time action can queue: live PRs, not drafts, no thread, not queued, no auto review started before. */
+  listed: readonly string[];
+  /** Queues `keys` for auto review; false when the server refused. */
+  onReviewListed: (keys: string[]) => Promise<boolean>;
   result: LaneResult | undefined;
   query: string;
   /** Items the focus filter removed from this lane. */
@@ -1028,6 +1060,13 @@ function LaneCard({
   // New items first so a capped lane never hides an arrival.
   const ordered = useMemo(() => [...items.filter((item) => item.isNew), ...items.filter((item) => !item.isNew)], [items]);
   const shown = expanded || query !== "" ? ordered : ordered.slice(0, LANE_PREVIEW);
+  // Review listed PRs: idle → inline "Start reviews for N listed PRs?" → busy, all in the lane heading.
+  const [asking, setAsking] = useState<{ keys: string[]; busy: boolean } | null>(null);
+  const startListed = () => {
+    if (asking === null || asking.busy) return;
+    setAsking({ ...asking, busy: true });
+    void onReviewListed(asking.keys).finally(() => setAsking(null));
+  };
   return (
     <section className="radar-lane" data-collapsed={collapsed || undefined}>
       <header className="radar-lane__head">
@@ -1041,9 +1080,50 @@ function LaneCard({
         >
           <Glyph name={collapsed ? "chevronRight" : "chevronDown"} className="radar-icon" />
           <span className="radar-lane__title">{lane.title}</span>
+          {autoReview ? (
+            <span
+              className="radar-chip radar-chip--muted"
+              title={`Auto review is on: a PR that newly appears in this lane starts a review thread. Change it in Settings → Plugins → Radar.${queued > 0 ? ` ${queued} listed PR${queued === 1 ? " waits" : "s wait"} for a review thread; 3 start per refresh.` : ""}`}
+            >
+              {queued > 0 ? `Auto review · ${queued} queued` : "Auto review"}
+            </span>
+          ) : null}
           {result?.loading ? <Glyph name="spinner" className="radar-icon radar-spin" /> : null}
         </button>
-        <span className="radar-lane__tools">
+        <span className="radar-lane__tools" data-active={asking !== null || undefined}>
+          {asking !== null ? (
+            <span className="radar-item__confirm" role="group" aria-label="Confirm review of listed PRs">
+              <span className="radar-item__prompt">
+                Start reviews for {asking.keys.length} listed PR{asking.keys.length === 1 ? "" : "s"}?
+              </span>
+              <button
+                type="button"
+                className="radar-item__rebase radar-item__rebase--go"
+                title="Starts one review thread per PR in the Reviews section, 3 per refresh"
+                disabled={asking.busy}
+                aria-busy={asking.busy || undefined}
+                onClick={startListed}
+                autoFocus
+              >
+                {asking.busy ? "Starting…" : "Start"}
+              </button>
+              {asking.busy ? null : (
+                <button type="button" className="radar-item__rebase" onClick={() => setAsking(null)}>
+                  Cancel
+                </button>
+              )}
+            </span>
+          ) : autoReview && listed.length > 0 ? (
+            <button
+              type="button"
+              className="radar-icon-btn"
+              title={`Review listed PRs: start a review thread for the ${listed.length} listed PR${listed.length === 1 ? "" : "s"} without one`}
+              aria-label="Review listed PRs"
+              onClick={() => setAsking({ keys: [...listed], busy: false })}
+            >
+              <Glyph name="listChecks" className="radar-icon" />
+            </button>
+          ) : null}
           {fresh > 0 ? (
             <button type="button" className="radar-icon-btn" title="Mark all seen" onClick={onSeen}>
               <Glyph name="seen" className="radar-icon" />
@@ -1658,9 +1738,13 @@ function RadarPage({ subPath }: PluginNavPanelProps) {
   const loadHidden = useCallback(() => call(rpc.call("radar_hidden_items", null) as Promise<HiddenEntry[]>), [call, rpc]);
   // Older servers send no `none`: every unlinked row then reads as not searched yet, never as a false "none found".
   const slackNone = useMemo(() => new Set(snapshot?.slack?.none ?? []), [snapshot]);
+  const queuedKeys = useMemo(() => new Set(Object.values(snapshot?.autoQueue ?? {}).flat().map(normKey)), [snapshot]);
   const reviewActions = useMemo(
     () => ({
       threadFor: (key: string) => snapshot?.reviews[key]?.threadId,
+      // "started": Auto Review started the row's thread. "queued": Review listed PRs queued it.
+      autoState: (key: string): "started" | "queued" | null =>
+        snapshot?.reviews[key]?.auto === true ? "started" : queuedKeys.has(normKey(key)) ? "queued" : null,
       hide: (item: RadarItem) => {
         setUndo({ key: item.key, title: item.title });
         const done = optimistic({ kind: "hide", key: item.key }, rpc.call("radar_hide_item", { key: item.key })).then((next) => {
@@ -1693,7 +1777,7 @@ function RadarPage({ subPath }: PluginNavPanelProps) {
         (await rpc.call(check ? "radar_slack_check" : "radar_slack_context", { key: item.key })) as SlackContextView,
       postSlack: async (item: RadarItem, thread: string) => (await rpc.call("radar_slack_post", { key: item.key, thread })).url,
     }),
-    [snapshot, slackNone, navigate, call, rpc, optimistic],
+    [snapshot, slackNone, queuedKeys, navigate, call, rpc, optimistic],
   );
   const [draft, setDraft] = useState<DraftResult | null>(null);
   const [editing, setEditing] = useState<Draft | null>(null);
@@ -1870,6 +1954,14 @@ function RadarPage({ subPath }: PluginNavPanelProps) {
             hidden={hidden}
             otherKind={otherKind}
             view={view}
+            autoReview={snapshot?.autoReview === true && isReviewRequestLane(lane)}
+            queued={snapshot?.autoQueue?.[lane.id]?.length ?? 0}
+            listed={
+              snapshot?.autoReview === true && isReviewRequestLane(lane)
+                ? listableIn(snapshot.autoListable?.[lane.id], (snapshot.results[lane.id]?.items ?? []).filter(inScope))
+                : NO_KEYS
+            }
+            onReviewListed={async (keys) => (await mutate(rpc.call("radar_auto_review_queue", { laneId: lane.id, keys }))) !== null}
             first={index === 0}
             last={index === visibleLanes.length - 1}
             onToggle={() => void mutate(rpc.call("radar_lane_upsert", { lane: { ...lane, collapsed: !lane.collapsed } }))}

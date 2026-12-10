@@ -155,6 +155,19 @@ export function inferCategory(lane: LaneShape): Category {
 }
 
 /**
+ * True for a lane that lists PRs waiting on your (or your team's) review: a live search
+ * source and a positive review-requested:, user-review-requested: or team-review-requested:
+ * qualifier. Narrower than the "reviews" category: reviewed-by: lanes (PRs you already
+ * reviewed) and Gitstream-only history lanes are not review requests. Auto Review uses this.
+ */
+export function isReviewRequestLane(lane: LaneShape): boolean {
+  const sources = Array.isArray(lane.sources) ? lane.sources : [];
+  if (!sources.some((source) => source === "github" || source === "delta")) return false;
+  const query = typeof lane.query === "string" ? lane.query : "";
+  return /(^|\s)(review-requested|user-review-requested|team-review-requested):\S/i.test(query);
+}
+
+/**
  * Stored and incoming lanes: a pinned category (a manual choice) sticks; otherwise the
  * category follows the query, so lanes saved before categories existed are migrated
  * and an unpinned lane is re-sorted when its query changes.

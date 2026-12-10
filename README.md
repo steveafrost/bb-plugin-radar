@@ -51,6 +51,57 @@ shows whatever is current.
     `reviewSkill` (GitHub/Delta PRs) and `triageSkill` (issues) choose it; empty
     (the default) means none. It is skipped when the target project
     cannot see that skill, or when you already picked a skill in the composer.
+- **Auto Review** (off by default; setting `autoReview`): a GitHub or Delta PR
+  that newly appears in a review-requested lane starts the same review thread
+  the row's Review action starts, without opening the composer or leaving the
+  page. The row links to the thread as usual, and the lane heading shows an
+  **Auto review** chip.
+  - Lanes: those whose query has a positive `review-requested:`,
+    `user-review-requested:` or `team-review-requested:`. `reviewed-by:` lanes
+    and Gitstream history do not count.
+  - The backlog is never reviewed by itself. When you turn it on, add or edit a
+    lane, or Radar starts with no stored state, the PRs already listed are only
+    recorded. A lane is recorded after a full read of its hosts.
+  - **Review listed PRs** reviews that backlog once, when you ask. While Auto
+    Review is on, the heading tools of each review-requested lane show this
+    button when a listed PR has no review thread. It asks
+    "Start reviews for N listed PRs?" in the heading, then queues those PRs:
+    GitHub and Delta PRs that are not drafts, not hidden, not filtered out by
+    Focus and have no thread. The first 3 start at once, the rest 3 per refresh,
+    through the same path as any auto review. The chip reads
+    **Auto review · N queued** until the queue is empty. A queued PR that
+    leaves the lane, is hidden, becomes a draft or gets a manual review before
+    its turn is dropped. The queue survives a refresh and a plugin reload;
+    turning Auto Review off empties it. From the CLI:
+    `bb radar auto-review --lane <lane-id> --yes` (without `--yes` it prints
+    what it would queue).
+  - A PR whose auto review already started is never offered or queued again,
+    also after you archive or delete that thread and after a plugin reload.
+    The count in the heading, the CLI preview and the CLI result use the same
+    list; when it is empty the CLI says so and queues nothing. A PR whose
+    spawn failed is still offered. The row's Review button still starts a
+    manual review for any PR.
+  - A row whose review thread was started by Auto Review shows a small
+    **auto review** chip; a row that waits in the queue shows **review queued**.
+  - Not reviewed: drafts (they start once ready), PRs you hid or that Focus
+    filters out, PRs that already have a thread, and an old PR that slides into
+    a full lane as others leave (last updated before the lane was recorded).
+  - At most 3 threads start per refresh; the rest start on the next ones. A PR
+    never gets a second thread, also after a plugin reload.
+  - The thread always runs in BB's personal project with a personal workspace
+    ("Don't work in a project"), never in the project matched to the repo. The
+    agent reads the PR with `gh` / `dt` and has no checkout, so no worktree is
+    prepared. Without a personal project, the PR is skipped. The manual Review
+    action is not changed: it still uses the project you pick in the composer.
+  - `autoReviewSkills`: comma-separated installed skill names; empty uses
+    `reviewSkill`. The first one installed for the personal project is invoked in the
+    opening message, the others are named in the prompt for the agent to load.
+  - `autoReviewModel`: `provider/model`, optionally followed by a space and a
+    reasoning level, for example `pi/anthropic/claude-fable-5-2 medium`. The
+    provider is the part before the first slash. Empty uses the BB default. A
+    value that does not fit is ignored with a warning in the plugin log.
+  - A failed spawn never fails the refresh. It is tried once more on the next
+    refresh, on the BB default model, then dropped. Both are logged.
 - **Rebase**: your own open PRs get a **Rebase** hover action. It asks
   "Rebase onto base?" inline (Confirm/Cancel), then shows busy, "Rebased",
   "Up to date" or the error on the row, and refreshes the lanes showing that PR.
@@ -112,7 +163,7 @@ state and results cache are moved into the database on load and their kv keys de
 
 AI execution uses a BB build exposing `experimental_ai.complete`. On other hosts, the AI fallback (`aiBaseUrl` https only, `aiKeyEnv`, `aiModel`; all three required) sends the key from that bb server environment variable to that endpoint; with neither, Radar reports that AI is unavailable, disables AI drafting, and keeps heuristic repo/area matching and manual focus controls. API availability is not a claim that every selectable model supports text completion. Provider failures are surfaced. Focus also falls back to name matching after a provider error.
 
-Settings use a **Sources** section that reports which sources Radar can read right now and what each one still needs, and an **AI & focus** section for model selection. Setting labels carry prefixes for **AI & focus**, **Sources**, **Refresh & retention**, and **Review workflows**. The current SDK has neither grouped nor provider/model setting descriptors. Its picker currently requires a concrete value, so Radar wraps it in an optional, explicitly saved override editor rather than passing `null` to the host component.
+Settings use a **Sources** section that reports which sources Radar can read right now and what each one still needs, and an **AI & focus** section for model selection. Setting labels carry prefixes for **AI & focus**, **Sources**, **Refresh & retention**, **Review workflows**, and **Auto review**. The current SDK has neither grouped nor provider/model setting descriptors. Its picker currently requires a concrete value, so Radar wraps it in an optional, explicitly saved override editor rather than passing `null` to the host component.
 
 ## Develop
 
@@ -140,6 +191,7 @@ Radar needs `gh` signed in on the bb host. Everything else is in
 | `draftNotes` | Plain-words context for the drafter: which repos live where, team names, label conventions. |
 | `maxAgeDays`, `refreshSeconds` | Hide items not updated in N days (default 60, 0 = no limit); poll interval (min 30s). |
 | `reviewSection`, `reviewSkill`, `gitstreamReviewSkill`, `triageSkill` | Thread section for Radar threads, and an installed skill to invoke per kind. |
+| `autoReview`, `autoReviewSkills`, `autoReviewModel` | Auto Review: start a review thread for each PR that newly appears in a review-requested lane (default off; PRs already listed start only through **Review listed PRs**); the skills to use (comma-separated, empty = `reviewSkill`); the model as `provider/model [reasoning]` (empty = BB default). |
 | `slackMcpUrl`, `slackTokenCommand`, `slackSweepMinutes` | Slack context: an MCP endpoint exposing `slack_search_public` and `slack_read_thread` (https), a command that prints its bearer token (run without a shell; last line wins), and the sweep interval (default 30, min 10). Both of the first two set = on. At Shopify: `https://tool-gateway.shopify.io/mcp` and `dev tokens get tool_gateway/personal`. |
 
 Example for a monorepo on Delta:
