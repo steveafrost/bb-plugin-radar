@@ -1,5 +1,5 @@
 // bb-plugin-radar — panel frontend. Compiled by `bb plugin build`.
-import { createContext, useCallback, useContext, useDeferredValue, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { createContext, useCallback, useContext, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   definePluginApp,
   experimental_NewThreadComposer as NewThreadComposer,
@@ -134,9 +134,15 @@ function useRadarBadge(): ExperimentalBadge | null {
   return count > 0 ? { count, label: `${count} new in Radar` } : null;
 }
 
+/** The last snapshot any board showed, so a remounted board paints at once instead of flashing empty. */
+let lastSnapshot: RadarSnapshot | null = null;
+
 function useRadar() {
   const rpc = useRpc<typeof rpcContract>();
-  const [snapshot, setSnapshot] = useState<RadarSnapshot | null>(null);
+  const [snapshot, setSnapshot] = useState<RadarSnapshot | null>(() => {
+    if (lastSnapshot?.hosts !== undefined) setHosts(lastSnapshot.hosts);
+    return lastSnapshot;
+  });
   const [error, setError] = useState("");
   const call = useCallback(
     async <T,>(promise: Promise<T>): Promise<T | null> => {
@@ -155,26 +161,43 @@ function useRadar() {
   // Ops sent but not yet answered. Each server snapshot is shown with them re-applied,
   // so the board changes on click and a refetch racing the RPC can't bring items back.
   const pending = useRef(new Set<PendingOp>());
-  const latest = useRef<RadarSnapshot | null>(null);
+  const latest = useRef<RadarSnapshot | null>(lastSnapshot);
+  // Bumped by every read and mutation (and on unmount): only the newest request's answer is shown.
+  const sequence = useRef(0);
   const show = useCallback(() => {
     if (latest.current !== null) setSnapshot(applyPending(latest.current, pending.current));
   }, []);
   const apply = useCallback((next: RadarSnapshot) => {
     if (next.hosts !== undefined) setHosts(next.hosts);
     latest.current = next;
+    lastSnapshot = next;
     show();
   }, [show]);
   const refetch = useCallback(() => {
-    void call(rpc.call("radar_snapshot", null) as Promise<RadarSnapshot>).then((next) => {
-      if (next !== null) apply(next);
-    });
-  }, [rpc, call, apply]);
-  useEffect(refetch, [refetch]);
+    const token = ++sequence.current;
+    // Not through `call`: a background read that succeeds must leave an action's error banner up.
+    (rpc.call("radar_snapshot", null) as Promise<RadarSnapshot>).then(
+      (next) => {
+        if (sequence.current === token) apply(next);
+      },
+      (cause) => {
+        if (sequence.current === token) setError(errorText(cause));
+      },
+    );
+  }, [rpc, apply]);
+  useEffect(() => {
+    refetch();
+    return () => {
+      sequence.current += 1;
+    };
+  }, [refetch]);
   useRealtime("radar-changed", refetch);
+  useReconnectReconcile(refetch);
   const mutate = useCallback(
     async (promise: Promise<unknown>) => {
+      const token = ++sequence.current;
       const next = (await call(promise)) as RadarSnapshot | null;
-      if (next !== null && Array.isArray(next.lanes)) apply(next);
+      if (next !== null && Array.isArray(next.lanes) && sequence.current === token) apply(next);
       return next;
     },
     [call, apply],
@@ -317,9 +340,10 @@ function SlackAction({ item }: { item: RadarItem }) {
     : mode === "none"
       ? "Context from Slack (none found)"
       : "Context from Slack (not searched yet)";
-  const close = () => {
+  // Only a keyboard close returns focus; a pointer or scroll close must not pull the page back.
+  const close = (refocus = false) => {
     setAnchor(null);
-    button.current?.querySelector("button")?.focus();
+    if (refocus) button.current?.querySelector("button")?.focus({ preventScroll: true });
   };
   return (
     <span
@@ -338,7 +362,7 @@ function SlackAction({ item }: { item: RadarItem }) {
       >
         <Glyph name={glyph} className="radar-act__icon" />
       </button>
-      {anchor !== null ? <SlackPopover item={item} anchor={anchor} check={!found} onClose={close} /> : null}
+      {anchor !== null ? <SlackPopover item={item} anchor={anchor} trigger={button} check={!found} onClose={close} /> : null}
     </span>
   );
 }
@@ -351,51 +375,93 @@ const SLACK_POP_HEIGHT = 420;
  * who, the AI summary (or the opening message), and on hover "Post to issue/PR", which asks once
  * more before it adds a comment. Fixed to the row's button so the lane's overflow can't clip it.
  */
-function SlackPopover({ item, anchor, check, onClose }: { item: RadarItem; anchor: DOMRect; check: boolean; onClose: () => void }) {
+function SlackPopover({
+  item,
+  anchor,
+  trigger,
+  check,
+  onClose,
+}: {
+  item: RadarItem;
+  /** Where the trigger was when it was clicked; re-measured on every render. */
+  anchor: DOMRect;
+  /** The element that wraps the trigger button. */
+  trigger: React.RefObject<HTMLElement | null>;
+  check: boolean;
+  onClose: (refocus?: boolean) => void;
+}) {
   const actions = useContext(ReviewActions)!;
   const pop = useRef<HTMLDivElement>(null);
   const [view, setView] = useState<SlackContextView | null>(null);
   const [loading, setLoading] = useState<"" | "load" | "check">(check ? "check" : "load");
   const [failure, setFailure] = useState("");
+  const [rect, setRect] = useState(anchor);
   const noun = item.kind === "pr" ? "PR" : "issue";
+  const close = useRef(onClose);
+  close.current = onClose;
+  // Only the newest request may write state; unmount retires them all.
+  const request = useRef(0);
   const load = useCallback(
     (search: boolean) => {
+      const token = ++request.current;
+      const current = () => request.current === token;
       setLoading(search ? "check" : "load");
       setFailure("");
       actions
         .loadSlack(item, search)
-        .then(setView)
-        .catch((cause) => setFailure(errorText(cause)))
-        .finally(() => setLoading(""));
+        .then((next) => { if (current()) setView(next); })
+        .catch((cause) => { if (current()) setFailure(errorText(cause)); })
+        .finally(() => { if (current()) setLoading(""); });
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [item.key],
   );
-  useEffect(() => load(check), [load, check]);
-  useEscape(true, onClose);
+  // Once per open, with the `check` it opened with: the first search flips `check` when it
+  // finds threads, and that must not start a second read.
+  const initialCheck = useRef(check);
+  useEffect(() => {
+    load(initialCheck.current);
+    return () => {
+      request.current += 1;
+    };
+  }, [load]);
+  useEscape(true, () => close.current(true));
   useEffect(() => {
     const onDown = (event: MouseEvent) => {
       const target = event.target as Node | null;
-      if (target && !pop.current?.contains(target) && !pop.current?.parentElement?.contains(target)) onClose();
+      if (target && !pop.current?.contains(target) && !pop.current?.parentElement?.contains(target)) close.current();
     };
-    const onMove = (event: Event) => {
-      if (!(event.target instanceof Node && pop.current?.contains(event.target))) onClose();
+    // Only a scroll that moves the trigger closes; other panes and the popover's own list do not.
+    const onScroll = (event: Event) => {
+      if (event.target instanceof Node && trigger.current !== null && event.target.contains(trigger.current)) close.current();
     };
+    const onResize = () => close.current();
     window.addEventListener("mousedown", onDown);
-    window.addEventListener("scroll", onMove, true);
-    window.addEventListener("resize", onMove);
+    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("resize", onResize);
     return () => {
       window.removeEventListener("mousedown", onDown);
-      window.removeEventListener("scroll", onMove, true);
-      window.removeEventListener("resize", onMove);
+      window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("resize", onResize);
     };
-  }, [onClose]);
-  const below = anchor.bottom + 6 + SLACK_POP_HEIGHT <= window.innerHeight || anchor.top < SLACK_POP_HEIGHT;
+  }, [trigger]);
+  // A poll can move the row: follow the trigger, and close when it left the viewport.
+  useLayoutEffect(() => {
+    const next = trigger.current?.querySelector("button")?.getBoundingClientRect();
+    if (next === undefined || next.bottom < 0 || next.top > window.innerHeight || next.right < 0 || next.left > window.innerWidth) {
+      close.current();
+      return;
+    }
+    if (next.top !== rect.top || next.bottom !== rect.bottom || next.right !== rect.right) setRect(next);
+  });
+  const spaceBelow = window.innerHeight - rect.bottom - 14;
+  const spaceAbove = rect.top - 14;
+  const below = spaceBelow >= SLACK_POP_HEIGHT || spaceBelow >= spaceAbove;
   const style: React.CSSProperties = {
-    right: Math.max(8, window.innerWidth - anchor.right),
-    ...(below ? { top: anchor.bottom + 6 } : { bottom: window.innerHeight - anchor.top + 6 }),
+    right: Math.max(8, window.innerWidth - rect.right),
+    ...(below ? { top: rect.bottom + 6 } : { bottom: window.innerHeight - rect.top + 6 }),
     width: Math.min(SLACK_POP_WIDTH, window.innerWidth - 16),
-    maxHeight: Math.min(SLACK_POP_HEIGHT, below ? window.innerHeight - anchor.bottom - 14 : anchor.top - 14),
+    maxHeight: Math.max(120, Math.min(SLACK_POP_HEIGHT, below ? spaceBelow : spaceAbove)),
   };
   const threads = view?.threads ?? [];
   return (
@@ -636,6 +702,12 @@ function FocusControl({
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [open, setOpen] = useState(false);
+  /** True once the Zen submenu was left for the main menu: only then does the main menu slide back in. */
+  const [back, setBack] = useState(false);
+  const leaveZen = () => {
+    setOpen(false);
+    setBack(true);
+  };
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const on = state?.enabled === true && isActive(state);
@@ -651,7 +723,7 @@ function FocusControl({
   }, [menuOpen]);
   useEscape(menuOpen, () => {
     if (open) {
-      setOpen(false);
+      leaveZen();
       requestAnimationFrame(() => document.querySelector<HTMLButtonElement>(".radar-filter__zen")?.focus());
     } else {
       setMenuOpen(false);
@@ -665,7 +737,7 @@ function FocusControl({
       setBusy(false);
       if (ok) {
         setText("");
-        setOpen(false);
+        leaveZen();
       }
     });
   };
@@ -678,7 +750,7 @@ function FocusControl({
         aria-expanded={menuOpen}
         aria-haspopup="dialog"
         aria-label={`Filter: ${CATEGORY_LABEL[view]}${on ? ", Zen active" : ""}`}
-        onClick={() => { setMenuOpen((value) => !value); setOpen(false); }}
+        onClick={() => { setMenuOpen((value) => !value); setOpen(false); setBack(false); }}
       >
         <span>Filter</span>
         <svg className="radar-filter__chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
@@ -686,7 +758,7 @@ function FocusControl({
       </button>
       {menuOpen ? (
         <div className={`radar-scope__pop radar-filter__pop${open ? " radar-filter__pop--zen" : ""}`} role="dialog" aria-label="Filter">
-          {!open ? <div className="radar-filter__main">
+          {!open ? <div className={`radar-filter__main${back ? " radar-filter__main--back" : ""}`}>
           <div className="radar-scope__section radar-filter__views">
             {(["all", "prs", "issues", "reviews"] as View[]).map((value) => (
               <button key={value} type="button" className="radar-scope__item" aria-pressed={view === value}
@@ -701,7 +773,7 @@ function FocusControl({
             <button type="button" className="radar-scope__item radar-filter__zen" aria-expanded={open}
               onClick={() => setOpen((value) => !value)}>
               <span className="radar-scope__name">Zen</span>
-              {on ? <span className="radar-views__dot" aria-label="Active" /> : null}
+              {on ? <span className="radar-views__dot radar-views__dot--inline" aria-label="Active" /> : null}
               <span aria-hidden="true">›</span>
             </button>
           </div>
@@ -710,7 +782,7 @@ function FocusControl({
         <div className="radar-filter__submenu" role="group" aria-label="Zen">
           <button type="button" className="radar-scope__item radar-filter__back"
             onClick={() => {
-              setOpen(false);
+              leaveZen();
               requestAnimationFrame(() => document.querySelector<HTMLButtonElement>(".radar-filter__zen")?.focus());
             }}>
             <span aria-hidden="true">‹</span>
@@ -847,7 +919,7 @@ function HiddenControl({
     document.querySelector<HTMLButtonElement>(".radar-hidden__trigger")?.focus();
   });
   useEffect(() => { if (count === 0) setOpen(false); }, [count]);
-  if (count === 0 && !open) return null;
+  if (count === 0) return null;
   const unhide = (key: string | "all") => {
     setEntries((list) => (list === null ? list : key === "all" ? [] : list.filter((entry) => entry.key !== key)));
     // A failed unhide leaves the count unchanged, so the effect above won't reload; do it here.
@@ -858,20 +930,18 @@ function HiddenControl({
   const tip = `${count} item${count === 1 ? "" : "s"} hidden from Radar`;
   return (
     <div className="radar-scope radar-hidden">
-      {count > 0 ? (
-        <button
-          type="button"
-          className="radar-icon-btn radar-hidden__trigger"
-          aria-expanded={open}
-          aria-haspopup="dialog"
-          aria-label={tip}
-          title={tip}
-          onClick={() => setOpen((value) => !value)}
-        >
-          <Glyph name="eyeOff" className="radar-icon" />
-          <span className="radar-hidden__count">{count}</span>
-        </button>
-      ) : null}
+      <button
+        type="button"
+        className="radar-icon-btn radar-hidden__trigger"
+        aria-expanded={open}
+        aria-haspopup="dialog"
+        aria-label={tip}
+        title={tip}
+        onClick={() => setOpen((value) => !value)}
+      >
+        <Glyph name="eyeOff" className="radar-icon" />
+        <span className="radar-hidden__count">{count}</span>
+      </button>
       {open ? (
         <div className="radar-scope__pop radar-hidden__pop" role="dialog" aria-label="Hidden items">
           <div className="radar-scope__label radar-hidden__head">
@@ -1631,6 +1701,14 @@ function RadarPage({ subPath }: PluginNavPanelProps) {
   // Typing stays responsive on big boards: lanes filter against a deferred copy of the search.
   const query = useDeferredValue(search).trim().toLowerCase();
   const tracking = useTrackBoxOpen();
+  // The box is module state: close it with the board, or a remount reopens it mid-load.
+  useEffect(() => () => trackBox.set(false), []);
+  /** Bumped for each editor opened, so a new session never inherits another one's fields. */
+  const [draftSession, setDraftSession] = useState(0);
+  const openEditor = (next: Draft) => {
+    setDraftSession((value) => value + 1);
+    setEditing(next);
+  };
 
   const lanes = snapshot?.lanes ?? [];
   const scope = scopeOf(snapshot);
@@ -1743,7 +1821,7 @@ function RadarPage({ subPath }: PluginNavPanelProps) {
             aiDetail={snapshot?.ai.detail ?? "Loading…"}
             onManual={() => {
               setDraft(null);
-              setEditing(toDraft());
+              openEditor(toDraft());
               trackBox.set(false);
             }}
             onDraft={async (description) => {
@@ -1771,14 +1849,14 @@ function RadarPage({ subPath }: PluginNavPanelProps) {
           <DraftPreview
             draft={draft}
             onAdd={() => void saveLane(draft.lane)}
-            onEdit={() => setEditing(toDraft({ ...draft.lane, id: undefined as unknown as string }))}
+            onEdit={() => openEditor(toDraft({ ...draft.lane, id: undefined as unknown as string }))}
             onDiscard={() => setDraft(null)}
           />
         ) : null}
 
         {editing !== null ? (
           <section className="radar-lane radar-lane--editor" aria-label={editing.id === undefined ? "New lane" : `Edit ${editing.title}`}>
-            <LaneEditor key={editing.id ?? "new"} initial={editing} maxAgeDays={snapshot?.maxAgeDays ?? 60} onSave={saveLane} onCancel={() => setEditing(null)} />
+            <LaneEditor key={`${editing.id ?? "new"}:${draftSession}`} initial={editing} maxAgeDays={snapshot?.maxAgeDays ?? 60} onSave={saveLane} onCancel={() => setEditing(null)} />
           </section>
         ) : null}
 
@@ -1797,7 +1875,7 @@ function RadarPage({ subPath }: PluginNavPanelProps) {
             onToggle={() => void mutate(rpc.call("radar_lane_upsert", { lane: { ...lane, collapsed: !lane.collapsed } }))}
             onEdit={() => {
               setDraft(null);
-              setEditing(toDraft(lane));
+              openEditor(toDraft(lane));
             }}
             onDelete={() => {
               if (window.confirm(`Remove the “${lane.title}” lane?`)) void mutate(rpc.call("radar_lane_delete", { laneId: lane.id }));
@@ -1842,7 +1920,7 @@ function RadarPage({ subPath }: PluginNavPanelProps) {
 
 function SourcesSettings() {
   const { values, isLoading } = useSettings();
-  if (values === undefined) return <section>{isLoading ? <p>Loading…</p> : <p>Settings unavailable.</p>}</section>;
+  if (values === undefined) return <section className="radar-settings">{isLoading ? <p>Loading…</p> : <p>Settings unavailable.</p>}</section>;
   // Use current settings, not labels from the board's last snapshot.
   const { hosts: { delta, gitstream }, problems } = readHosts(values as HostSettings);
   const gitstreamHint =
@@ -1867,7 +1945,7 @@ function SourcesSettings() {
     },
   ];
   return (
-    <section>
+    <section className="radar-settings">
       <p>GitHub is always enabled. Lanes skip Delta and Gitstream history until each is configured.</p>
       {rows.map((row) => (
         <p key={row.id}><strong>{row.name}</strong> — {row.enabled ? "On" : "Off"}. {row.detail}</p>
@@ -1890,22 +1968,40 @@ function AiSettings() {
   const [ready, setReady] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
-  useEffect(() => {
-    let active = true;
-    void Promise.all([rpc.call("radar_ai_get", null), rpc.call("radar_snapshot", null)]).then(([value, snapshot]) => {
-      if (!active) return;
-      setSelection(value);
-      setStatus((snapshot as RadarSnapshot).ai.detail);
-      setReady(true);
-    }).catch((cause) => { if (active) setError(errorText(cause)); });
-    return () => { active = false; };
+  const mounted = useRef(true);
+  const latestStatus = useRef(0);
+  /** The AI status line; it changes with the override and with the fallback settings. */
+  const refreshStatus = useCallback(() => {
+    const token = ++latestStatus.current;
+    void rpc.call("radar_snapshot", null).then((snapshot) => {
+      if (mounted.current && latestStatus.current === token) setStatus((snapshot as RadarSnapshot).ai.detail);
+    }).catch(() => {
+      // Keep the last known status; the next change reads it again.
+    });
   }, [rpc]);
+  useEffect(() => {
+    mounted.current = true;
+    const token = ++latestStatus.current;
+    void Promise.all([rpc.call("radar_ai_get", null), rpc.call("radar_snapshot", null)]).then(([value, snapshot]) => {
+      if (!mounted.current) return;
+      setSelection(value);
+      if (latestStatus.current === token) setStatus((snapshot as RadarSnapshot).ai.detail);
+      setReady(true);
+    }).catch((cause) => {
+      if (!mounted.current) return;
+      if (latestStatus.current === token) setStatus("");
+      setError(errorText(cause));
+    });
+    return () => { mounted.current = false; };
+  }, [rpc]);
+  useRealtime("radar-changed", refreshStatus);
   async function save(next: AiOverride) {
     setSaving(true);
     try {
       setSelection(await rpc.call("radar_ai_set", next));
       setError("");
       setEditing(false);
+      refreshStatus();
     } catch (cause) {
       setError(errorText(cause));
     } finally {
@@ -1914,15 +2010,16 @@ function AiSettings() {
   }
   const [draft, setDraft] = useState<ExperimentalProviderModelPickerValue>({ providerId: "", model: "", reasoningLevel: "medium" });
   return (
-    <section>
+    <section className="radar-settings">
       <p>Draft lanes and interpret focus using BB’s configured providers. On BB builds without that, Radar uses the AI fallback settings (endpoint, key variable, model).</p>
       <p>
         {selection
           ? `${selection.providerId} / ${selection.model}${selection.reasoningLevel ? ` (${selection.reasoningLevel})` : ""}`
           : "Use BB default"}
       </p>
-      <p>{status}</p>
+      {status ? <p>{status}</p> : null}
       <button
+        type="button"
         className="radar-btn"
         disabled={!ready || saving}
         onClick={() => {
@@ -1938,11 +2035,12 @@ function AiSettings() {
       >
         Choose override
       </button>
-      {selection ? <button className="radar-btn" disabled={saving} onClick={() => void save(null)}>Use BB default</button> : null}
+      {selection ? <button type="button" className="radar-btn" disabled={saving} onClick={() => void save(null)}>Use BB default</button> : null}
       {editing ? (
         <div>
           <ProviderModelPicker value={draft} onChange={setDraft} disabled={saving} />
           <button
+            type="button"
             className="radar-btn"
             disabled={saving || !draft.providerId || !draft.model}
             onClick={() =>
@@ -1955,7 +2053,7 @@ function AiSettings() {
           >
             Save override
           </button>
-          <button className="radar-btn" disabled={saving} onClick={() => setEditing(false)}>Cancel</button>
+          <button type="button" className="radar-btn" disabled={saving} onClick={() => setEditing(false)}>Cancel</button>
         </div>
       ) : null}
       {error ? <p role="alert">{error}</p> : null}
