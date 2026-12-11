@@ -737,7 +737,11 @@ export default async function plugin(bb: BbPluginApi) {
   const mentions = new MentionTracker(loadMentionStore(), async (path, method = "GET") => {
     const output = await tool(config.ghPath, ["api", "--method", method, path], "GitHub notifications");
     return output.trim() ? parseJson(output, "GitHub notifications") : null;
-  }, "github.com", async () => { saveMentionRows(mentions.state); });
+  }, "github.com", async () => {
+    // An unload closes the database while a scan can still be on its way out.
+    if (disposed) return;
+    saveMentionRows(mentions.state);
+  });
   const persistMentions = async () => { saveMentionRows(mentions.state); };
   // Candidates last scanned: updatedAt is the item's when it was last scanned successfully ("" = due).
   const candidateSchema = z.object({ key: z.string(), repo: z.string(), number: z.number(), kind: z.enum(["pr", "issue"]), updatedAt: z.string().default(""), seenAt: z.string().default("") });
@@ -828,6 +832,7 @@ export default async function plugin(bb: BbPluginApi) {
         }
       }
       await persistSeen();
+      if (disposed) return;
       await persistMentions();
       publish();
     });
@@ -848,6 +853,13 @@ export default async function plugin(bb: BbPluginApi) {
     (await bb.storage.kv.get<Record<string, string>>("reviewProjects")) ?? {};
 
   const results: Record<string, LaneResult> = {};
+  /**
+   * Lane id → when its last successful live fetch started, in this process. Never set from the
+   * results cache: Auto Review baselines a lane only from a read made after it was turned on.
+   */
+  const freshFetchedAt = new Map<string, number>();
+  /** When Auto Review was last turned on in this process; 0 = it was already on at start. */
+  let autoEnabledAt = 0;
   let fetchedAt = "";
   // Last refresh's results, so a restart or reload shows what we knew instead of blank lanes.
   type CachedLane = { laneId: string; queryKey: string; result: LaneResult };
@@ -961,6 +973,8 @@ export default async function plugin(bb: BbPluginApi) {
   let labelIndex: LabelIndex | null = loadLabelIndex();
   await bb.storage.kv.delete("labelIndex");
   let labelIndexing: Promise<void> | null = null;
+  /** The running review-link prune (and its one-time section backfill), so unload can wait for it. */
+  let reviewPrune: Promise<void> | null = null;
   let disposed = false;
   let wakeSleep: (() => void) | undefined;
   let inFlight: Promise<void> | null = null;
@@ -1317,10 +1331,12 @@ export default async function plugin(bb: BbPluginApi) {
       ...(previous?.checkedSources === undefined ? {} : { checkedSources: previous.checkedSources }),
     };
     publish();
+    const startedAt = Date.now();
     try {
       const { items, fetched, error, checkedSources, complete } = await fetchLane(lane);
       // An edit during the fetch starts its own refresh; this older result must not win.
       if (disposed || !stillCurrent(lane)) return;
+      freshFetchedAt.set(lane.id, startedAt);
       results[lane.id] = {
         laneId: lane.id,
         items: withNew(lane.id, items, complete),
@@ -1385,6 +1401,8 @@ export default async function plugin(bb: BbPluginApi) {
         reconcileHiddenItems();
         // Auto Review never fails a refresh: runAutoReview logs and swallows its own errors.
         await runAutoReview();
+        // An unload during the cycle closed the database and the kv handle.
+        if (disposed) return;
         // Drop results and seen sets for lanes that no longer exist.
         const ids = new Set(lanes.map((lane) => lane.id));
         for (const id of Object.keys(results)) if (!ids.has(id)) delete results[id];
@@ -1503,7 +1521,11 @@ export default async function plugin(bb: BbPluginApi) {
     const queryChanged = previous === undefined || laneQueryKey(previous) !== laneQueryKey(lane);
     if (queryChanged) {
       if (previous !== undefined) {
+        // The old query's rows, baseline and queue say nothing about the new one: a failed
+        // first fetch must show the error alone, and no queued key may start under the new query.
+        delete results[lane.id];
         delete seen[lane.id];
+        dropAutoState([lane.id]);
         await persistSeen();
       }
       void refreshLane(lane).then(() => isMentionLane(lane) ? syncMentions() : undefined).catch(error => bb.log.warn(`lane refresh failed: ${String(error)}`));
@@ -1516,6 +1538,7 @@ export default async function plugin(bb: BbPluginApi) {
     await saveLanes(lanes.filter((lane) => lane.id !== laneId));
     delete results[laneId];
     delete seen[laneId];
+    dropAutoState([laneId]);
     await persistSeen();
     publish();
     return snapshot();
@@ -1713,11 +1736,13 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function defaultProjectFor(repo: string): Promise<string | null> {
     const remembered = reviewProjects[repo];
-    const projects = await bb.sdk.projects.list({ includePersonal: false });
+    // The personal project is listed too: "Don't work in a project" is a choice to remember.
+    const projects = await bb.sdk.projects.list({ includePersonal: true });
     const list = Array.isArray(projects) ? projects : ((projects as { projects?: unknown[] }).projects ?? []);
-    const rows = list as { id: string; gitRemoteUrl: string | null }[];
+    const rows = list as { id: string; kind?: string; gitRemoteUrl: string | null }[];
     if (remembered !== undefined && rows.some((project) => project.id === remembered)) return remembered;
-    const match = rows.find((project) => project.gitRemoteUrl !== null && remoteRepo(project.gitRemoteUrl) === repo.toLowerCase());
+    // Only a real project is offered by its remote; the personal one is never guessed.
+    const match = rows.find((project) => project.kind !== "personal" && typeof project.gitRemoteUrl === "string" && remoteRepo(project.gitRemoteUrl) === repo.toLowerCase());
     return match?.id ?? null;
   }
 
@@ -1837,6 +1862,30 @@ export default async function plugin(bb: BbPluginApi) {
     autoQueue = {};
     void Promise.all([persistAutoBaselines(), persistAutoQueue()]).catch((error: unknown) => bb.log.warn(`auto review state write failed: ${String(error)}`));
   }
+  /**
+   * Forgets what Auto Review holds for lanes that were deleted or whose query changed: the
+   * fresh-read mark, the baseline and the "Review listed PRs" queue.
+   */
+  function dropAutoState(laneIds: string[]): void {
+    let baselines = false;
+    let queue = false;
+    for (const id of laneIds) {
+      freshFetchedAt.delete(id);
+      if (autoBaselines[id] !== undefined) {
+        delete autoBaselines[id];
+        baselines = true;
+      }
+      if (autoQueue[id] !== undefined) {
+        const { [id]: _dropped, ...rest } = autoQueue;
+        autoQueue = rest;
+        queue = true;
+      }
+    }
+    if (!baselines && !queue) return;
+    void Promise.all([baselines ? persistAutoBaselines() : undefined, queue ? persistAutoQueue() : undefined]).catch((error: unknown) => {
+      if (!disposed) bb.log.warn(`auto review state write failed: ${String(error)}`);
+    });
+  }
   /** Never for something the user hid, filtered out with Focus, or already has a thread for. */
   const autoSkip = (item: RadarItem) => isHidden(item) || !visible(item) || reviews[item.key] !== undefined;
   const autoSeenStatuses = (): Map<string, AutoSeenStatus> => new Map([...autoSeen].map(([key, entry]) => [key, entry.status]));
@@ -1928,14 +1977,25 @@ export default async function plugin(bb: BbPluginApi) {
     for (const lane of eligible) {
       const result = results[lane.id];
       const live = lane.sources.filter((source) => source !== "gitstream" && enabled.includes(source));
+      // No live source (a Delta-only lane while Delta is not set up) is not a full read: "every
+      // source answered" would be true of nothing, and would let the seen keys be pruned.
       const complete =
-        result !== undefined && !result.loading && result.fetchedAt !== "" && live.every((source) => result.checkedSources?.includes(source) === true);
+        result !== undefined && !result.loading && result.fetchedAt !== "" && live.length > 0 && live.every((source) => result.checkedSources?.includes(source) === true);
       if (!complete) allComplete = false;
       read.set(lane.id, { complete, items: result?.items ?? [] });
       const baseline = autoBaselines[lane.id];
-      // A lane is baselined only from a full read: after a partial one, the failed host's
-      // backlog would all look new once it recovers.
-      if (result === undefined || (baseline === undefined && !complete)) continue;
+      if (result === undefined || live.length === 0) continue;
+      if (baseline === undefined) {
+        // A lane is baselined only from a full read: after a partial one, the failed host's
+        // backlog would all look new once it recovers.
+        if (!complete) continue;
+        // And only from a live read made since Auto Review came on. A cached snapshot, or one
+        // from before, is older than the board: its baseline would date before PRs that were
+        // already listed, and the lane's next refresh would review them. The lane waits for
+        // its own refresh; a refresh or "Review listed PRs" of another lane does not baseline it.
+        const fresh = freshFetchedAt.get(lane.id);
+        if (fresh === undefined || fresh < autoEnabledAt) continue;
+      }
       ready.push({ lane, baselineAt: baseline?.at ?? null, items: result.items });
     }
     const plan = selectAutoReviews({
@@ -2056,17 +2116,23 @@ export default async function plugin(bb: BbPluginApi) {
     if ((await bb.storage.kv.get<boolean>("reviewSectionBackfilled")) === true) return;
     const sectionId = await reviewSectionId();
     if (sectionId === null) return;
-    const threads = await Promise.all(
-      Object.values(reviews).map(async ({ threadId }) => {
-        try {
-          const thread = (await bb.sdk.threads.get({ threadId })) as { sectionId?: string | null };
-          return { id: threadId, sectionId: thread.sectionId ?? null };
-        } catch {
-          return { id: threadId, sectionId: "unknown" };
-        }
-      }),
-    );
-    await Promise.all(threadsToSection(threads).map((threadId) => bb.sdk.threads.update({ threadId, sectionId })));
+    if (disposed) return;
+    const threads: { id: string; sectionId: string | null }[] = [];
+    // A few at a time: one read per review link, and the list only grows.
+    await pool(Object.values(reviews), async ({ threadId }) => {
+      try {
+        const thread = (await bb.sdk.threads.get({ threadId })) as { sectionId?: string | null };
+        threads.push({ id: threadId, sectionId: thread.sectionId ?? null });
+      } catch {
+        threads.push({ id: threadId, sectionId: "unknown" });
+      }
+    });
+    if (disposed) return;
+    await pool(threadsToSection(threads), async (threadId) => {
+      await bb.sdk.threads.update({ threadId, sectionId });
+    });
+    // An unload stopped the pool early: leave the flag unset so the next start finishes the move.
+    if (disposed) return;
     await bb.storage.kv.set("reviewSectionBackfilled", true);
   }
 
@@ -2075,20 +2141,21 @@ export default async function plugin(bb: BbPluginApi) {
     const entries = Object.entries(reviews);
     if (entries.length === 0) return;
     const pruned: string[] = [];
-    await Promise.all(
-      entries.map(async ([key, review]) => {
-        try {
-          const thread = (await bb.sdk.threads.get({ threadId: review.threadId })) as {
-            archivedAt?: number | null;
-            deletedAt?: number | null;
-          };
-          if (thread.archivedAt != null || thread.deletedAt != null) pruned.push(key);
-        } catch (error) {
-          // Unknown thread → gone. Anything else (transient) keeps the link.
-          if (/not.?found|404/i.test(String(error))) pruned.push(key);
-        }
-      }),
-    );
+    // A few at a time (this runs after every refresh), and none once the plugin unloads.
+    await pool(entries, async ([key, review]) => {
+      try {
+        const thread = (await bb.sdk.threads.get({ threadId: review.threadId })) as {
+          archivedAt?: number | null;
+          deletedAt?: number | null;
+        };
+        if (thread.archivedAt != null || thread.deletedAt != null) pruned.push(key);
+      } catch (error) {
+        // Unknown thread → gone. Anything else (transient, or the unload) keeps the link.
+        if (!disposed && /not.?found|404/i.test(String(error))) pruned.push(key);
+      }
+    });
+    // An unload invalidated the kv handle; the links are checked again after the next start.
+    if (disposed) return;
     // `reviews` may have changed during the reads: drop only links that still point at the dead thread.
     const checked = new Map(entries);
     const next = { ...reviews };
@@ -2102,6 +2169,22 @@ export default async function plugin(bb: BbPluginApi) {
     reviews = next;
     await bb.storage.kv.set("reviews", reviews);
     publish();
+  }
+
+  /** One prune at a time, tracked so unload waits for it; `backfill` adds the one-time section move. */
+  function runReviewPrune(backfill: boolean): Promise<void> {
+    if (disposed) return Promise.resolve();
+    if (reviewPrune !== null) return reviewPrune;
+    const running: Promise<void> = pruneReviews()
+      .then(() => (backfill ? backfillReviewSection() : undefined))
+      .catch((error: unknown) => {
+        if (!disposed) bb.log.warn(`review prune${backfill ? "/backfill" : ""} failed: ${String(error)}`);
+      })
+      .finally(() => {
+        if (reviewPrune === running) reviewPrune = null;
+      });
+    reviewPrune = running;
+    return running;
   }
 
   /**
@@ -2302,6 +2385,8 @@ export default async function plugin(bb: BbPluginApi) {
   const SLACK_ISSUES_PER_SWEEP = 8;
   const SLACK_CALL_GAP_MS = 1_200;
   const SLACK_TOKEN_TTL_MS = 20 * 60_000;
+  /** Slack's answers for a thread that will never be readable again. */
+  const SLACK_THREAD_GONE = /\b(thread_not_found|channel_not_found|message_not_found)\b/i;
   type SlackThreadRow = {
     issue_key: string;
     channel_id: string;
@@ -2482,11 +2567,32 @@ export default async function plugin(bb: BbPluginApi) {
       );
       for (const hit of found) upsert.run(item.key, hit.channelId, hit.threadTs, hit.channelName, hit.permalink);
 
-      const threads = slackThreads(item.key).slice(0, MAX_THREADS_PER_ISSUE);
+      const linked = slackThreads(item.key).slice(0, MAX_THREADS_PER_ISSUE);
       const setRead = db.prepare("UPDATE slack_threads SET latest_ts = ?, author = ?, opening = ?, replies = ? WHERE issue_key = ? AND channel_id = ? AND thread_ts = ?");
+      const dropThread = db.prepare("DELETE FROM slack_threads WHERE issue_key = ? AND channel_id = ? AND thread_ts = ?");
       let gained = false;
-      for (const thread of threads) {
-        const read = parseThreadJson(await slackCall("slack_read_thread", { channel_id: thread.channel_id, ts: thread.thread_ts, message_ts: thread.thread_ts, format: "json", limit: 200 }));
+      let readError = "";
+      const threads: SlackThreadRow[] = [];
+      for (const thread of linked) {
+        let read: ReturnType<typeof parseThreadJson>;
+        try {
+          read = parseThreadJson(await slackCall("slack_read_thread", { channel_id: thread.channel_id, ts: thread.thread_ts, message_ts: thread.thread_ts, format: "json", limit: 200 }));
+        } catch (error) {
+          // These stop the whole check: a shutdown, or a state every later call would hit too.
+          if (error instanceof ToolAborted || error instanceof SlackRateLimited || error instanceof SlackAuthError) throw error;
+          const message = error instanceof Error ? error.message : String(error);
+          if (SLACK_THREAD_GONE.test(message)) {
+            // Deleted, or its channel is gone or private now: the link is dead for good. Without
+            // this, one dead thread failed every check of the item and held its sweep slot.
+            dropThread.run(item.key, thread.channel_id, thread.thread_ts);
+          } else {
+            // Anything else is this thread's problem alone: its siblings are still read, and it is tried again next check.
+            readError = message;
+            threads.push(thread);
+          }
+          continue;
+        }
+        threads.push(thread);
         const latest = compareTs(read.latestTs, thread.latest_ts) > 0 ? read.latestTs : thread.latest_ts;
         if (thread.latest_ts === "" && latest !== "") gained = true;
         setRead.run(latest, read.author || thread.author, read.opening || thread.opening, Math.max(read.replies, thread.replies), item.key, thread.channel_id, thread.thread_ts);
@@ -2496,6 +2602,7 @@ export default async function plugin(bb: BbPluginApi) {
 
       const context = slackContext(item.key);
       let summaryError = context.summaryError;
+      // `threads` holds only rows that still exist: a dead thread is never summarized.
       const stale = threads.filter((thread) => thread.latest_ts !== "" && compareTs(thread.latest_ts, thread.synced_ts) > 0);
       if (stale.length > 0 && aiBackend(bb, aiFallback()) !== null) {
         summaryError = "";
@@ -2518,6 +2625,8 @@ export default async function plugin(bb: BbPluginApi) {
       }
       // A shutdown mid-check must not store a half-read result as this item's context.
       if (disposed || controller.signal.aborted) throw new ToolAborted("Slack");
+      // A thread that could not be read this time is the note to show; it is tried again next check.
+      if (readError !== "") summaryError = readError;
       saveSlackContext(item.key, { ...context, summaryError, updatedAt: gained ? new Date().toISOString() : context.updatedAt });
     });
   }
@@ -2661,6 +2770,10 @@ export default async function plugin(bb: BbPluginApi) {
     radar_lanes_reset: async () => {
       await saveLanes(DEFAULT_LANES.map((lane) => ({ ...lane })));
       seen = {};
+      // Nothing of the old board carries over: rows, fresh-read marks, baselines or queued reviews.
+      for (const id of Object.keys(results)) delete results[id];
+      freshFetchedAt.clear();
+      resetAutoBaselines();
       await persistSeen();
       void refreshAll();
       return snapshot();
@@ -2711,6 +2824,8 @@ export default async function plugin(bb: BbPluginApi) {
     // baselines are dropped so that turning it on again records the board afresh instead of
     // reviewing what arrived meanwhile.
     if (previous.autoReview !== config.autoReview) {
+      // Only a lane read after this moment is baselined (see autoReviewCycle).
+      if (config.autoReview) autoEnabledAt = Date.now();
       resetAutoBaselines();
       bb.log.info(`auto review ${config.autoReview ? "on: PRs already listed are recorded, not reviewed" : "off"}`);
     }
@@ -2730,9 +2845,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (stale) void buildLabelIndex();
       await settledOrAborted(signal, refreshAll());
       if (signal.aborted || disposed) return;
-      void pruneReviews()
-        .then(backfillReviewSection)
-        .catch((error) => bb.log.warn(`review prune/backfill failed: ${String(error)}`));
+      void runReviewPrune(true);
       while (!signal.aborted && !disposed) {
         await abortableSleep(signal, config.refreshSeconds * 1000, (wake) => {
           wakeSleep = wake;
@@ -2740,7 +2853,7 @@ export default async function plugin(bb: BbPluginApi) {
         if (signal.aborted || disposed) return;
         await settledOrAborted(signal, refreshAll());
         if (signal.aborted || disposed) return;
-        void pruneReviews().catch((error) => bb.log.warn(`review prune failed: ${String(error)}`));
+        void runReviewPrune(false);
       }
     },
   });
@@ -3150,7 +3263,10 @@ export default async function plugin(bb: BbPluginApi) {
     // capped all the same, so that nothing in them can hold the unload.
     let timer: ReturnType<typeof setTimeout> | undefined;
     await Promise.race([
-      Promise.allSettled([inFlight, slackSweep]),
+      // Everything that can still write: a refresh, a sweep, lane fetches, the Auto Review
+      // cycle, the mention sync, the review prune and the label index. bb closes the database
+      // and invalidates the kv handle right after this hook.
+      Promise.allSettled([inFlight, slackSweep, autoCycle, mentionSync, reviewPrune, labelIndexing, ...Array.from(laneFetches.values(), (entry) => entry.promise)]),
       new Promise<void>((resolve) => {
         timer = setTimeout(resolve, DISPOSE_WAIT_MS);
       }),

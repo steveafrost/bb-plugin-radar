@@ -35,8 +35,9 @@ import { slackRowMode, type SlackRowMode } from "./slack-row";
 import { canRebase, rebaseHelp, type Viewer } from "./rebase";
 import { DEFAULT_SKILL_SETTINGS, threadSkills, type SkillSettings } from "./review-skills";
 import { summarizeLane } from "./lane-summary";
-import { draftCategory, draftInferredCategory, fromDraft, gitstreamScoped, pickCategory, toDraft, type Draft, type ListKey } from "./lane-draft";
-import { applyPending, type PendingOp } from "./optimistic";
+import { draftCategory, draftInferredCategory, draftProblem, fromDraft, gitstreamScoped, pickCategory, toDraft, type Draft, type ListKey } from "./lane-draft";
+import { applyPending, createPendingOps, type PendingOp } from "./optimistic";
+import { askingStale, listableIn, matchesSearch, NO_KEYS, type Asking } from "./review-listed";
 import { createEscapeStack } from "./escape";
 import { normKey } from "./hidden";
 import "./app.css";
@@ -59,13 +60,6 @@ function useEscape(active: boolean, handler: () => void) {
 }
 
 const LANE_PREVIEW = 8;
-const NO_KEYS: readonly string[] = [];
-/** The server's queueable keys for a lane (`autoListable`), narrowed to the items the panel shows in its scope. */
-function listableIn(listable: readonly string[] | undefined, shown: readonly { key: string }[]): readonly string[] {
-  if (listable === undefined || listable.length === 0) return NO_KEYS;
-  const inView = new Set(shown.map((item) => item.key));
-  return listable.filter((key) => inView.has(key));
-}
 
 function relative(stamp: string): string {
   const time = Date.parse(stamp);
@@ -168,25 +162,33 @@ function useRadar() {
   // Hosts are module state shared with the lane helpers, so set them before the render that reads them.
   // Ops sent but not yet answered. Each server snapshot is shown with them re-applied,
   // so the board changes on click and a refetch racing the RPC can't bring items back.
-  const pending = useRef(new Set<PendingOp>());
+  // An op whose answer was discarded for a newer request stays applied until that request's
+  // snapshot is shown (see createPendingOps).
+  const pending = useRef<ReturnType<typeof createPendingOps> | null>(null);
+  pending.current ??= createPendingOps();
+  const ops = pending.current;
   const latest = useRef<RadarSnapshot | null>(lastSnapshot);
   // Bumped by every read and mutation (and on unmount): only the newest request's answer is shown.
   const sequence = useRef(0);
+  const mounted = useRef(true);
   const show = useCallback(() => {
-    if (latest.current !== null) setSnapshot(applyPending(latest.current, pending.current));
-  }, []);
-  const apply = useCallback((next: RadarSnapshot) => {
+    if (latest.current !== null) setSnapshot(applyPending(latest.current, ops.list()));
+  }, [ops]);
+  /** Shows the snapshot that request `token` returned; the ops it covers stop being pending. */
+  const apply = useCallback((next: RadarSnapshot, token: number) => {
     if (next.hosts !== undefined) setHosts(next.hosts);
     latest.current = next;
     lastSnapshot = next;
+    ops.applied(token);
     show();
-  }, [show]);
+  }, [show, ops]);
   const refetch = useCallback(() => {
+    if (!mounted.current) return;
     const token = ++sequence.current;
     // Not through `call`: a background read that succeeds must leave an action's error banner up.
     (rpc.call("radar_snapshot", null) as Promise<RadarSnapshot>).then(
       (next) => {
-        if (sequence.current === token) apply(next);
+        if (sequence.current === token) apply(next, token);
       },
       (cause) => {
         if (sequence.current === token) setError(errorText(cause));
@@ -194,8 +196,10 @@ function useRadar() {
     );
   }, [rpc, apply]);
   useEffect(() => {
+    mounted.current = true;
     refetch();
     return () => {
+      mounted.current = false;
       sequence.current += 1;
     };
   }, [refetch]);
@@ -205,7 +209,7 @@ function useRadar() {
     async (promise: Promise<unknown>) => {
       const token = ++sequence.current;
       const next = (await call(promise)) as RadarSnapshot | null;
-      if (next !== null && Array.isArray(next.lanes) && sequence.current === token) apply(next);
+      if (next !== null && Array.isArray(next.lanes) && sequence.current === token) apply(next, token);
       return next;
     },
     [call, apply],
@@ -213,16 +217,25 @@ function useRadar() {
   /** Shows `op` at once, then settles on the server's answer (or reverts if the call fails). */
   const optimistic = useCallback(
     async (op: PendingOp, promise: Promise<unknown>) => {
-      pending.current.add(op);
+      const token = ++sequence.current;
+      ops.add(op, token);
       show();
-      try {
-        return await mutate(promise);
-      } finally {
-        pending.current.delete(op);
+      const next = (await call(promise)) as RadarSnapshot | null;
+      if (next === null || !Array.isArray(next.lanes)) {
+        // Failed: revert. Ops that succeeded but were superseded by this request need a fresh read.
+        const settle = ops.failed(op);
         show();
+        if (settle) refetch();
+        return next;
       }
+      // Superseded: the op stays applied until the newer request's snapshot is shown. When
+      // that one already landed, nothing else will bring a snapshot that covers the op.
+      const reread = ops.succeeded(op, sequence.current);
+      if (sequence.current === token) apply(next, token);
+      else if (reread) refetch();
+      return next;
     },
-    [mutate, show],
+    [call, apply, show, refetch, ops],
   );
   return { rpc, snapshot, error, setError, mutate, call, optimistic };
 }
@@ -1007,7 +1020,7 @@ function LaneCard({
   view,
   autoReview,
   queued,
-  listed,
+  listed: allListed,
   onReviewListed,
   first,
   last,
@@ -1045,15 +1058,11 @@ function LaneCard({
 }) {
   const items = useMemo(
     () =>
-      (result?.items ?? []).filter(
-        (item) =>
-          query === "" ||
-          `${item.title} ${item.repo} ${item.number} ${item.author} ${item.labels.join(" ")}`
-            .toLowerCase()
-            .includes(query),
-      ),
+      (result?.items ?? []).filter((item) => matchesSearch(item, query)),
     [result, query],
   );
+  // Review listed PRs counts and queues what the lane shows: a search narrows it like the list.
+  const listed = useMemo(() => (query === "" ? allListed : listableIn(allListed, items)), [allListed, items, query]);
   const fresh = items.filter((item) => item.isNew).length;
   const collapsed = lane.collapsed === true && query === "";
   const [expanded, setExpanded] = useState(false);
@@ -1061,7 +1070,17 @@ function LaneCard({
   const ordered = useMemo(() => [...items.filter((item) => item.isNew), ...items.filter((item) => !item.isNew)], [items]);
   const shown = expanded || query !== "" ? ordered : ordered.slice(0, LANE_PREVIEW);
   // Review listed PRs: idle → inline "Start reviews for N listed PRs?" → busy, all in the lane heading.
-  const [asking, setAsking] = useState<{ keys: string[]; busy: boolean } | null>(null);
+  const [asking, setAsking] = useState<Asking>(null);
+  // The confirm names a count: it closes when Auto Review goes off, nothing is left to review,
+  // or the search changes what the lane lists. One that is already starting stays until it ends.
+  const stale = askingStale(asking, autoReview, listed.length);
+  useEffect(() => {
+    if (stale) setAsking(null);
+  }, [stale]);
+  useEffect(() => {
+    setAsking((current) => (current !== null && !current.busy ? null : current));
+  }, [query]);
+  useEscape(asking !== null && !asking.busy, () => setAsking(null));
   const startListed = () => {
     if (asking === null || asking.busy) return;
     setAsking({ ...asking, busy: true });
@@ -1350,11 +1369,14 @@ function LaneEditor({
   ]);
   const refineMore = set_([draft.titleIncludes, draft.labelsAny, draft.excludeAuthors]);
   const summary = summarizeLane(fromDraft(draft));
+  // "14d" or "abc" in a number field: say so here instead of sending a lane the server rejects.
+  const problem = draftProblem(draft);
   return (
     <form
       className="radar-ed"
       onSubmit={(event) => {
         event.preventDefault();
+        if (problem !== "") return;
         setSaving(true);
         void onSave(fromDraft(draft)).then(() => setSaving(false));
       }}
@@ -1487,7 +1509,8 @@ function LaneEditor({
         <button type="button" className="radar-btn" onClick={onCancel}>
           Cancel
         </button>
-        <button type="submit" className="radar-btn radar-btn--primary" disabled={saving}>
+        {problem !== "" ? <span className="radar-ed__warn" role="alert">{problem}</span> : null}
+        <button type="submit" className="radar-btn radar-btn--primary" disabled={saving || problem !== ""}>
           {initial.id === undefined ? "Add lane" : "Save"}
         </button>
       </footer>

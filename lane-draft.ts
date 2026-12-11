@@ -1,5 +1,5 @@
 /** Editor form state <-> Lane. Pure, so the round trip is unit-tested. */
-import { enabledSources, inferCategory, SOURCES, type Category, type Lane, type Source } from "./lanes";
+import { enabledSources, inferCategory, MAX_LIMIT, SOURCES, type Category, type Lane, type Source } from "./lanes";
 
 export type ListKey = "labels" | "excludeLabels" | "titleIncludes" | "labelsAny" | "excludeAuthors";
 
@@ -89,6 +89,26 @@ export function pickCategory(draft: Draft, category: Category): Draft {
 export const gitstreamScoped = (draft: Draft) =>
   [draft.reviewRequested, draft.author, draft.assignee, draft.reviewedBy, draft.head].some((value) => value.trim() !== "");
 
+/**
+ * A numeric form field: undefined when empty, and also when it is not a whole number ("14d",
+ * "abc"). Number() would give NaN, which JSON turns into null, and the lane then fails with
+ * "expected number, received null". `draftProblem` reports the bad text instead.
+ */
+export function draftNumber(value: string): number | undefined {
+  const text = value.trim();
+  return /^\d{1,9}$/.test(text) ? Number(text) : undefined;
+}
+
+/** What stops the form from being saved, in words ("" = nothing): the numeric fields only. */
+export function draftProblem(draft: Draft): string {
+  const check = (value: string, label: string, max: number) => {
+    if (value.trim() === "") return "";
+    const parsed = draftNumber(value);
+    return parsed === undefined || parsed < 1 || parsed > max ? `${label} must be a whole number from 1 to ${max}.` : "";
+  };
+  return check(draft.limit, "Limit", MAX_LIMIT) || check(draft.updatedWithinDays, "Updated within days", 365);
+}
+
 export function fromDraft(draft: Draft): Partial<Lane> {
   const opt = (value: string) => (value.trim() === "" ? undefined : value.trim());
   const arr = (value: string[]) => (value.length ? value : undefined);
@@ -99,7 +119,7 @@ export function fromDraft(draft: Draft): Partial<Lane> {
     excludeAuthors: arr(draft.excludeAuthors),
     excludeDrafts: draft.excludeDrafts || undefined,
     hideParentsOfMine: draft.hideParentsOfMine || undefined,
-    updatedWithinDays: opt(draft.updatedWithinDays) === undefined ? undefined : Number(draft.updatedWithinDays),
+    updatedWithinDays: draftNumber(draft.updatedWithinDays),
   };
   const hasFilter = Object.values(filter).some((value) => value !== undefined);
   const lane = JSON.parse(
@@ -129,7 +149,7 @@ export function fromDraft(draft: Draft): Partial<Lane> {
             }
           : undefined,
       filter: hasFilter ? filter : undefined,
-      limit: opt(draft.limit) === undefined ? undefined : Number(draft.limit),
+      limit: draftNumber(draft.limit),
       description: draft.description,
       collapsed: draft.collapsed,
     }),
