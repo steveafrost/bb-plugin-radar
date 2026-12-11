@@ -163,7 +163,7 @@ state and results cache are moved into the database on load and their kv keys de
 
 AI execution uses a BB build exposing `experimental_ai.complete`. On other hosts, the AI fallback (`aiBaseUrl` https only, `aiKeyEnv`, `aiModel`; all three required) sends the key from that bb server environment variable to that endpoint; with neither, Radar reports that AI is unavailable, disables AI drafting, and keeps heuristic repo/area matching and manual focus controls. API availability is not a claim that every selectable model supports text completion. Provider failures are surfaced. Focus also falls back to name matching after a provider error.
 
-Settings use a **Sources** section that reports which sources Radar can read right now and what each one still needs, and an **AI & focus** section for model selection. Setting labels carry prefixes for **AI & focus**, **Sources**, **Refresh & retention**, **Review workflows**, and **Auto review**. The current SDK has neither grouped nor provider/model setting descriptors. Its picker currently requires a concrete value, so Radar wraps it in an optional, explicitly saved override editor rather than passing `null` to the host component.
+Settings are stored in plugin kv (`radarSettings`), not in `bb.settings`, so BB shows Radar's five grouped sections instead of one flat Configuration card. Fields that belong to a switch (Delta, Gitstream history, Auto Review, Slack context) show only while it is on, and CLI paths, the Delta display name and the AI fallback sit under **Advanced**. The first start after an upgrade copies the old `bb.settings` values over once (`settingsMigratedV1`); BB shows its old Configuration card until Radar is reloaded once. `bb plugin config radar` no longer has keys: use `bb radar config`.
 
 ## Develop
 
@@ -178,7 +178,15 @@ The plugin targets BB 0.49 or newer and Plugin SDK 0.6.132. The SDK does not dec
 ## Setup
 
 Radar needs `gh` signed in on the bb host. Everything else is in
-**Settings → Plugins → Radar** (or `bb plugin config radar set <key> <value>`):
+**Settings → Plugins → Radar**, which covers every setting below in five sections
+(**Sources**, **Reviews**, **AI & focus**, **Slack context**, **Refresh & advanced**).
+The same keys work from the CLI: `bb radar config` lists them, and
+`bb radar config get <key>`, `set <key> <value>` and `unset <key>` read, change and reset one.
+A change is validated and applied at once.
+
+`deltaEnabled` and `slackEnabled` are the Delta and Slack context switches. Off keeps the host, repo,
+endpoint and token command, so on restores them. Setting a Delta host or repo, or the Slack endpoint,
+from the CLI switches that feature on.
 
 | Setting | What it does |
 | --- | --- |
@@ -197,10 +205,10 @@ Radar needs `gh` signed in on the bb host. Everything else is in
 Example for a monorepo on Delta:
 
 ```sh
-bb plugin config radar set deltaHost delta.acme.dev
-bb plugin config radar set deltaRepo acme/monorepo
-bb plugin config radar set deltaCheckout ~/src/monorepo   # optional: Rebase
-bb plugin config radar set areaRepo acme/monorepo
+bb radar config set deltaHost delta.acme.dev
+bb radar config set deltaRepo acme/monorepo
+bb radar config set deltaCheckout ~/src/monorepo   # optional: Rebase
+bb radar config set areaRepo acme/monorepo
 # optional, read-only: old PRs from before the move
-bb plugin config radar set gitstreamHistory true
+bb radar config set gitstreamHistory true
 ```

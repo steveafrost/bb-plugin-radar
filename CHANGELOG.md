@@ -2,6 +2,18 @@
 
 Notable changes to Radar, newest first. Source releases are tagged `vX.Y.Z`.
 
+## Unreleased
+
+### Changed
+
+- **Settings page redesign.** Five grouped sections (**Sources**, **Reviews**, **AI & focus**, **Slack context**, **Refresh & advanced**) replace the flat 28-field Configuration card. Delta, Gitstream history, Auto Review and Slack context show their fields only while switched on. CLI paths, the Delta display name and the AI fallback sit under a collapsed **Advanced** disclosure. Intervals and the maximum age are dropdowns with a **Custom…** option, and the Auto Review model uses BB's model picker. Every control saves by itself and shows a refused value's reason beside it.
+- Settings moved from `bb.settings` to plugin storage. The first start copies the saved values over once; nothing is lost. BB shows its old Configuration card until Radar is reloaded once.
+- Delta and Slack context have their own switches (`deltaEnabled`, `slackEnabled`): off keeps the host, repo, endpoint and token command.
+
+### Added
+
+- `bb radar config [list | get <key> | set <key> <value> | unset <key>]` reads and changes every setting, with the same validation as the Settings page. It replaces `bb plugin config radar`, which has no keys any more.
+
 ## 0.5.8 (2026-12-10)
 
 ### Added

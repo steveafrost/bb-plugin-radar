@@ -82,7 +82,21 @@ import {
 import { abortableSleep, settledOrAborted } from "./service-wait";
 import { enabledSources } from "./lanes";
 import { slackBoardState } from "./slack-row";
-import { hosts, hostsSchema, readHosts, setHosts } from "./hosts";
+import { hosts, hostsSchema, readHosts, setHosts, type Hosts } from "./hosts";
+import {
+  DEFAULT_RADAR_SETTINGS,
+  DERIVED_FLAG_KEYS,
+  isDeltaEnabled,
+  isRadarSettingKey,
+  isSlackEnabled,
+  LEGACY_SETTING_DESCRIPTORS,
+  normalizeRadarSettings,
+  parseCliSettingValue,
+  RADAR_SETTING_KEYS,
+  validateSettingsPatch,
+  type RadarSettings,
+  type RadarSettingKey,
+} from "./settings";
 import {
   addHidden,
   entryFor,
@@ -332,7 +346,25 @@ export type SlackContextView = {
   isNew: boolean;
 };
 
+/** What the Settings page and `bb radar config` read. */
+export type RadarSettingsView = {
+  /** Stored settings, with the two on/off flags resolved (see isDeltaEnabled / isSlackEnabled). */
+  settings: RadarSettings & { deltaEnabled: boolean; slackEnabled: boolean };
+  aiOverride: AiOverride;
+  /** The AI status line. */
+  aiDetail: string;
+  hosts: Hosts;
+  /** Host settings that are malformed right now; that host is off until they are fixed. */
+  problems: string[];
+  /** This boot copied the legacy BB settings into Radar's own storage; BB still shows its Configuration card until a reload. */
+  migratedThisBoot: boolean;
+};
+
 export const rpcContract = defineRpcContract({
+  /** Radar's settings with what the Settings page shows beside them. */
+  radar_settings_get: { input: z.null(), output: z.any() },
+  /** A partial settings update: validated, saved and applied live; returns the updated view. */
+  radar_settings_set: { input: z.record(z.string(), z.unknown()), output: z.any() },
   radar_snapshot: { input: z.null(), output: z.any() },
   radar_badge: { input: z.null(), output: z.object({ new: z.number(), fetchedAt: z.string() }) },
   radar_ai_get: { input: z.null(), output: aiOverrideSchema },
@@ -408,160 +440,24 @@ export const rpcContract = defineRpcContract({
 export type DraftResult = { lane: Lane; preview: LaneResult };
 
 export default async function plugin(bb: BbPluginApi) {
-  const settings = bb.settings.define({
-    refreshSeconds: {
-      type: "number",
-      label: "Refresh & retention · Refresh interval in seconds (min 30)",
-      default: 90,
-      experimental_schema: z.number().min(30),
-    },
-    maxAgeDays: {
-      type: "number",
-      label: "Refresh & retention · Maximum age in days (0 = no limit)",
-      description: "Hide items not updated within this many days in every lane.",
-      default: DEFAULT_MAX_AGE_DAYS,
-      experimental_schema: z.number().int().min(0).max(3650),
-    },
-    ghPath: { type: "string", label: "Sources · GitHub CLI executable", default: "gh" },
-    deltaHost: { type: "string", label: "Sources · Delta host name (e.g. delta.example.com)", default: "" },
-    deltaRepo: { type: "string", label: "Sources · Delta repo, owner/name (empty = off)", default: "" },
-    deltaLabel: { type: "string", label: "Sources · Name shown for Delta", default: "Delta" },
-    dtPath: { type: "string", label: "Sources · Delta CLI executable", default: "dt" },
-    deltaCheckout: {
-      type: "string",
-      label: "Sources · Delta checkout for Rebase (absolute path; origin must be Delta; empty = no Rebase on Delta)",
-      description: "Radar fetches into private refs/radar/* refs and uses git replay, so the checkout's worktree, branches and origin/* are untouched. Only the rebased PR branch is force-pushed, with a lease.",
-      default: "",
-    },
-    gitstreamHistory: {
-      type: "boolean",
-      label: "Sources · Show Gitstream PRs as read-only history",
-      description: "Off by default; Gitstream no longer accepts PR writes. When on, lanes that include Gitstream also list old Gitstream PRs; Radar never writes to Gitstream.",
-      default: false,
-    },
-    gitstreamRepo: { type: "string", label: "Sources · Gitstream history repo, owner/name", default: "" },
-    gitstreamWebUrl: { type: "string", label: "Sources · Gitstream history web URL (https origin)", default: "" },
-    gitstreamLabel: { type: "string", label: "Sources · Name shown for Gitstream history (\"history\" is appended)", default: "Gitstream" },
-    gsPath: { type: "string", label: "Sources · Gitstream CLI executable (history only)", default: "gs" },
-    areaRepo: {
-      type: "string",
-      label: "AI & focus · Area monorepo, owner/name (empty = none)",
-      description: "Its //path labels become Focus areas.",
-      default: "",
-    },
-    aiBaseUrl: {
-      type: "string",
-      label: "AI & focus · Fallback endpoint, OpenAI-compatible https URL (empty = none)",
-      description: "Used only when this BB host has no configured-provider completion (experimental_ai). Receives the key below; /v1/chat/completions is appended.",
-      default: "",
-    },
-    aiKeyEnv: {
-      type: "string",
-      label: "AI & focus · Fallback key environment variable",
-      default: "",
-    },
-    aiModel: {
-      type: "string",
-      label: "AI & focus · Fallback model",
-      default: "",
-    },
-    draftNotes: {
-      type: "string",
-      label: "AI & focus · Lane drafting notes (optional)",
-      description: "Describe your repos, teams and labels in plain words.",
-      default: "",
-    },
-    reviewSection: {
-      type: "string",
-      label: "Review workflows · Thread section (created if missing; empty = none)",
-      default: "Reviews",
-    },
-    reviewSkill: {
-      type: "string",
-      label: "Review workflows · GitHub / Delta review skill (empty = none)",
-      default: DEFAULT_SKILL_SETTINGS.reviewSkill,
-    },
-    gitstreamReviewSkill: {
-      type: "string",
-      label: "Review workflows · Gitstream history review skill (empty = none)",
-      default: DEFAULT_SKILL_SETTINGS.gitstreamReviewSkill,
-    },
-    triageSkill: {
-      type: "string",
-      label: "Review workflows · Issue triage skill (empty = none)",
-      default: DEFAULT_SKILL_SETTINGS.triageSkill,
-    },
-    autoReview: {
-      type: "boolean",
-      label: "Auto review · Start a review thread when a PR newly appears in a review-requested lane",
-      description:
-        "Off by default. Applies to GitHub and Delta PRs in lanes whose query has review-requested:, user-review-requested: or team-review-requested:. PRs already listed when you turn it on are not reviewed by themselves: use Review listed PRs in the lane heading (or bb radar auto-review --lane <id> --yes) to queue them once. Drafts wait until they are ready. At most 3 threads start per refresh. The thread always runs in BB's personal project with a personal workspace: the agent reads the PR with gh / dt and has no checkout.",
-      default: false,
-    },
-    autoReviewSkills: {
-      type: "string",
-      label: "Auto review · Skills, comma-separated installed skill names (empty = the GitHub / Delta review skill)",
-      description: "The first skill installed for BB's personal project is invoked in the opening message; the others are named in the prompt for the agent to load.",
-      default: "",
-    },
-    autoReviewModel: {
-      type: "string",
-      label: "Auto review · Model, as provider/model with an optional reasoning level (empty = BB default)",
-      description: "Example: pi/anthropic/claude-fable-5-2 medium. The provider is the part before the first slash. A value that does not fit this form is ignored with a warning in the plugin log.",
-      default: "",
-    },
-    slackMcpUrl: {
-      type: "string",
-      label: "Slack context · Slack MCP endpoint, https URL (empty = off)",
-      description:
-        "Radar searches public Slack channels for messages that link your GitHub issues, follows their threads and drafts a short \"Slack context\" comment. Nothing is posted until you approve it; Radar then edits its one comment in place.",
-      default: "",
-    },
-    slackTokenCommand: {
-      type: "string",
-      label: "Slack context · Command that prints the endpoint's bearer token",
-      description: "Run on the bb host without a shell; the last line it prints is the token. Re-run when the token expires.",
-      default: "",
-    },
-    slackSweepMinutes: {
-      type: "number",
-      label: "Slack context · Minutes between Slack sweeps (min 10)",
-      description: "Each sweep checks a few issues, least recently checked first, to stay inside Slack's rate limits.",
-      default: 30,
-      experimental_schema: z.number().min(10).max(1440),
-    },
-  });
-  type Config = {
-    refreshSeconds: number;
-    maxAgeDays: number;
-    gitstreamHistory: boolean;
-    deltaCheckout: string;
-    gitstreamRepo: string;
-    gitstreamWebUrl: string;
-    gitstreamLabel: string;
-    deltaHost: string;
-    deltaRepo: string;
-    deltaLabel: string;
-    areaRepo: string;
-    draftNotes: string;
-    aiBaseUrl: string;
-    aiKeyEnv: string;
-    aiModel: string;
-    gsPath: string;
-    ghPath: string;
-    dtPath: string;
-    reviewSection: string;
-    reviewSkill: string;
-    gitstreamReviewSkill: string;
-    triageSkill: string;
-    autoReview: boolean;
-    autoReviewSkills: string;
-    autoReviewModel: string;
-    slackMcpUrl: string;
-    slackTokenCommand: string;
-    slackSweepMinutes: number;
-  };
-  const readConfig = (values: Config): Config => ({
+  // Settings live in kv ("radarSettings"). BB's flat settings card is registered only on the one
+  // boot that copies the old values over; after that nothing is defined, so BB shows Radar's
+  // grouped Settings sections alone.
+  const migrated = (await bb.storage.kv.get<boolean>("settingsMigratedV1")) === true;
+  const savedKv = await bb.storage.kv.get<Record<string, unknown>>("radarSettings");
+  const legacySettings = migrated ? null : bb.settings.define(LEGACY_SETTING_DESCRIPTORS);
+  /** The legacy values last seen, so that a legacy edit on the migration boot applies only what changed. */
+  let legacyValues: Record<string, unknown> = legacySettings === null ? {} : { ...(await legacySettings.get()) };
+  // What kv already holds wins over the legacy value.
+  let stored: RadarSettings = normalizeRadarSettings({ ...legacyValues, ...(savedKv ?? {}) });
+  if (!migrated) {
+    await bb.storage.kv.set("radarSettings", stored);
+    await bb.storage.kv.set("settingsMigratedV1", true);
+  }
+  const migratedThisBoot = !migrated;
+  /** The settings as the server uses them: trimmed and clamped, bad values switched off. */
+  type Config = Omit<RadarSettings, "deltaEnabled" | "slackEnabled"> & { deltaEnabled: boolean; slackEnabled: boolean };
+  const readConfig = (values: RadarSettings): Config => ({
     refreshSeconds: Number.isFinite(values.refreshSeconds) ? Math.max(30, values.refreshSeconds) : 90,
     maxAgeDays: values.maxAgeDays === undefined ? DEFAULT_MAX_AGE_DAYS : maxAgeDays(values.maxAgeDays),
     gitstreamHistory: values.gitstreamHistory === true,
@@ -591,6 +487,8 @@ export default async function plugin(bb: BbPluginApi) {
     slackMcpUrl: fallbackBaseUrl(values.slackMcpUrl ?? ""),
     slackTokenCommand: (values.slackTokenCommand ?? "").trim(),
     slackSweepMinutes: Number.isFinite(values.slackSweepMinutes) ? Math.min(1440, Math.max(10, values.slackSweepMinutes)) : 30,
+    deltaEnabled: isDeltaEnabled(values),
+    slackEnabled: isSlackEnabled(values),
   });
   const savedAi = aiOverrideSchema.safeParse(await bb.storage.kv.get<unknown>("aiOverride"));
   let aiOverride: AiOverride = savedAi.success ? savedAi.data : null;
@@ -602,13 +500,17 @@ export default async function plugin(bb: BbPluginApi) {
     bb.log.warn(`deltaCheckout "${trimmed.slice(0, 80)}" is not an absolute path; Rebase on Delta is off`);
     return "";
   }
+  /** What the last applyHosts found wrong, for the Settings page. */
+  let hostProblems: string[] = [];
   /** Applies the host settings; malformed values switch that host off and are logged. */
   function applyHosts(values: Config): void {
-    const { hosts: next, problems } = readHosts(values);
+    // Delta switched off keeps its host and repo in storage; they are only not read.
+    const { hosts: next, problems } = readHosts(values.deltaEnabled ? values : { ...values, deltaHost: "", deltaRepo: "" });
+    hostProblems = problems;
     for (const problem of problems) bb.log.warn(`${problem}; that host is off`);
     setHosts(next);
   }
-  let config = readConfig(await settings.get());
+  let config = readConfig(stored);
   applyHosts(config);
   /** Parsed Auto Review skills ([] = the reviewSkill setting) and model (null = BB default). */
   let autoSkills: string[] = [];
@@ -2271,7 +2173,7 @@ export default async function plugin(bb: BbPluginApi) {
     const delta = hosts().delta;
     if (delta === null) throw new UserError("Delta is not configured.");
     const cwd = config.deltaCheckout;
-    if (cwd === "") throw new UserError(`Set "Local checkout of the Delta repo used for Rebase" in Radar settings to rebase ${SOURCE_LABEL.delta} PRs.`);
+    if (cwd === "") throw new UserError(`Set the Rebase checkout under Sources in Radar settings to rebase ${SOURCE_LABEL.delta} PRs.`);
     if (target.repo.toLowerCase() !== delta.repo.toLowerCase()) throw new UserError(`Radar only rebases ${delta.repo} PRs on ${SOURCE_LABEL.delta}.`);
     const git = (args: string[], label: string, timeoutMs?: number) => capture("git", args, label, { cwd, timeoutMs });
     const origin = await git(gitOriginArgs(), "git remote");
@@ -2423,7 +2325,7 @@ export default async function plugin(bb: BbPluginApi) {
   /** Per-issue lock, so a manual check, a sweep and an approval never interleave on one issue. */
   const slackBusy = new Map<string, Promise<unknown>>();
 
-  const slackEnabled = () => config.slackMcpUrl !== "" && config.slackTokenCommand !== "";
+  const slackEnabled = () => config.slackEnabled && config.slackMcpUrl !== "" && config.slackTokenCommand !== "";
   const threadKey = (row: Pick<SlackThreadRow, "channel_id" | "thread_ts">) => `${row.channel_id}:${row.thread_ts}`;
 
   function slackThreads(key: string): SlackThreadRow[] {
@@ -2747,6 +2649,8 @@ export default async function plugin(bb: BbPluginApi) {
   bb.rpc.register(rpcContract, {
     radar_snapshot: () => snapshot(),
     radar_badge: () => ({ new: newCount(), fetchedAt }),
+    radar_settings_get: () => settingsView(),
+    radar_settings_set: (patch) => applySettingsUpdate(patch),
     radar_ai_get: () => aiOverride,
     radar_ai_set: async (next) => {
       await bb.storage.kv.set("aiOverride", next);
@@ -2812,12 +2716,8 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
-  settings.onChange((values) => {
-    if (disposed) return;
-    const hadLabels = labelRepo();
-    const hadDelta = JSON.stringify(hosts().delta);
-    const previous = config;
-    config = readConfig(values);
+  /** Applies the settings in `stored` to the running plugin; `previous` is the config before the change. */
+  function reconfigure(previous: Config, hadLabels: string, hadDelta: string): void {
     applyHosts(config);
     applyAutoReview(config, previous);
     // Off: the running cycle stops before its next spawn (it re-reads config.autoReview), and the
@@ -2835,6 +2735,77 @@ export default async function plugin(bb: BbPluginApi) {
     publish();
     wakeSleep?.();
     wakeSlack?.();
+  }
+
+  /** kv writes of the settings, one after another so that the last change is the one stored. */
+  let settingsWrites: Promise<void> = Promise.resolve();
+  /**
+   * Makes `next` the settings: applied to the running plugin at once (in this tick), then
+   * written to kv. A CLI or legacy edit that sets a Delta host/repo or a Slack endpoint while
+   * that feature is switched off switches it on, unless the same edit sets the flag itself.
+   */
+  function commitSettings(next: RadarSettings, patch: Partial<RadarSettings>): Promise<void> {
+    const filled = (value: string | undefined) => (value ?? "").trim() !== "";
+    if (patch.deltaEnabled === undefined && next.deltaEnabled === false && (filled(patch.deltaHost) || filled(patch.deltaRepo))) next.deltaEnabled = true;
+    if (patch.slackEnabled === undefined && next.slackEnabled === false && filled(patch.slackMcpUrl)) next.slackEnabled = true;
+    const hadLabels = labelRepo();
+    const hadDelta = JSON.stringify(hosts().delta);
+    const previous = config;
+    stored = next;
+    config = readConfig(stored);
+    reconfigure(previous, hadLabels, hadDelta);
+    const snapshotToStore = stored;
+    settingsWrites = settingsWrites.catch(() => undefined).then(async () => {
+      if (!disposed) await bb.storage.kv.set("radarSettings", snapshotToStore);
+    });
+    return settingsWrites;
+  }
+
+  function settingsView(): RadarSettingsView {
+    return {
+      settings: { ...stored, deltaEnabled: isDeltaEnabled(stored), slackEnabled: isSlackEnabled(stored) },
+      aiOverride,
+      aiDetail: aiState().detail,
+      hosts: hosts(),
+      problems: hostProblems,
+      migratedThisBoot,
+    };
+  }
+
+  /** Validates a partial update, saves it and applies it live. An invalid value changes nothing. */
+  async function applySettingsUpdate(patch: unknown): Promise<RadarSettingsView> {
+    if (disposed) throw new UserError("Radar is reloading. Try again in a moment.");
+    const checked = validateSettingsPatch(patch);
+    if (!checked.ok) throw new UserError(checked.error);
+    // Text is stored trimmed, so a stray space never shows as a customised value.
+    const clean = Object.fromEntries(Object.entries(checked.patch).map(([key, value]) => [key, typeof value === "string" ? value.trim() : value])) as Partial<RadarSettings>;
+    await commitSettings({ ...stored, ...clean }, clean);
+    return settingsView();
+  }
+
+  /** Puts one setting back to its default (an on/off flag back to "derived"). */
+  async function resetSetting(key: RadarSettingKey): Promise<RadarSettingsView> {
+    if (disposed) throw new UserError("Radar is reloading. Try again in a moment.");
+    const next: RadarSettings = { ...stored };
+    if (key === "deltaEnabled" || key === "slackEnabled") delete next[key];
+    else Object.assign(next, { [key]: DEFAULT_RADAR_SETTINGS[key] });
+    await commitSettings(next, {});
+    return settingsView();
+  }
+
+  // Only on the migration boot: BB still shows its Configuration card until the next load, so
+  // an edit made there must still land. Later boots register nothing.
+  legacySettings?.onChange((values) => {
+    if (disposed) return;
+    const changed: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(values)) {
+      if (legacyValues[key] !== value) changed[key] = value;
+    }
+    legacyValues = { ...values };
+    if (Object.keys(changed).length === 0) return;
+    // As lenient as the legacy card was: readConfig switches a bad value off and logs it.
+    const patch = changed as Partial<RadarSettings>;
+    void commitSettings(normalizeRadarSettings({ ...stored, ...patch }), patch).catch((error: unknown) => bb.log.warn(`settings were not saved: ${String(error)}`));
   });
 
   bb.background.service("poll", {
@@ -2886,9 +2857,14 @@ export default async function plugin(bb: BbPluginApi) {
     "                                            queue the lane's listed PRs for auto review, once (needs Auto Review on)",
     "  bb radar rebase <url|owner/repo#n> [--source github|delta] --yes [--json]",
     "                                            rebase your own open PR (GitHub server-side; Delta via git)",
+    "  bb radar config [list] [--json]           every setting and its value",
+    "  bb radar config get <key> [--json]        one setting",
+    "  bb radar config set <key> <value>         change one setting (validated, applied at once)",
+    "  bb radar config unset <key>               put one setting back to its default (also: reset)",
     "",
     "Repos are owner/name (or a unique tail, e.g. billing); areas of the area repo (a setting)",
     "are //<path> label keys (or a unique tail, e.g. mobile); no-area is that repo without an area label.",
+    "Settings are also on Settings → Plugins → Radar; config set takes true/false for on/off settings.",
     "Auto Review (settings autoReview, autoReviewSkills, autoReviewModel as provider/model [reasoning]) starts a",
     "review thread for each PR that newly appears in a review-requested lane; status shows when it is on and",
     "how many PRs are queued. PRs already listed are reviewed only when you queue them: auto-review --lane.",
@@ -2928,6 +2904,7 @@ export default async function plugin(bb: BbPluginApi) {
       { name: "slack", summary: "Slack context for board items: linked public threads and Radar's summary", usage: "bb radar slack [<url|key|owner/repo#n>] [--json]" },
       { name: "slack-check", summary: "Check one open issue or PR against Slack now (never posts)", usage: "bb radar slack-check <url|key|owner/repo#n> [--json]" },
       { name: "auto-review", summary: "Queue a lane's listed PRs for auto review, once (needs Auto Review on and --yes)", usage: "bb radar auto-review --lane <lane-id> [--yes] [--json]" },
+      { name: "config", summary: "Read or change Radar settings", usage: "bb radar config [list | get <key> | set <key> <value> | unset <key>] [--json]" },
       {
         name: "rebase",
         summary: "Rebase your own open PR onto its base (GitHub server-side, Delta via git replay + leased push; needs --yes)",
@@ -3243,6 +3220,38 @@ export default async function plugin(bb: BbPluginApi) {
               exitCode: 0,
               stdout: json ? JSON.stringify({ ...target, ...result }) : `${name}: ${result.message} (head ${result.headSha.slice(0, 12)})`,
             };
+          }
+          case "config": {
+            const [action = "list", key, ...valueParts] = rest;
+            const configUsage = "Usage: bb radar config [list | get <key> | set <key> <value> | unset <key>] [--json]";
+            const view = settingsView().settings;
+            const show = (value: unknown) => (typeof value === "string" ? value : String(value));
+            if (action === "list") {
+              if (key !== undefined) return { exitCode: 1, stderr: configUsage };
+              if (json) return { exitCode: 0, stdout: JSON.stringify(view) };
+              const width = Math.max(...RADAR_SETTING_KEYS.map((name) => name.length));
+              return { exitCode: 0, stdout: RADAR_SETTING_KEYS.map((name) => `${name.padEnd(width)}  ${show(view[name])}`.trimEnd()).join("\n") };
+            }
+            if (!["get", "set", "unset", "reset"].includes(action) || key === undefined) return { exitCode: 1, stderr: configUsage };
+            if (!isRadarSettingKey(key)) return { exitCode: 1, stderr: `Unknown setting "${key}". Run bb radar config list for the keys.` };
+            if (action === "get") {
+              if (valueParts.length > 0) return { exitCode: 1, stderr: configUsage };
+              return { exitCode: 0, stdout: json ? JSON.stringify(view[key]) : show(view[key]) };
+            }
+            let next: RadarSettingsView;
+            if (action === "set") {
+              if (valueParts.length === 0) return { exitCode: 1, stderr: `Usage: bb radar config set ${key} <value>   (bb radar config unset ${key} restores the default)` };
+              // A value with spaces (e.g. a model with a reasoning level) need not be quoted.
+              const parsed = parseCliSettingValue(key, valueParts.join(" "));
+              if (!parsed.ok) return { exitCode: 1, stderr: parsed.error };
+              next = await applySettingsUpdate(parsed.patch);
+            } else {
+              if (valueParts.length > 0) return { exitCode: 1, stderr: configUsage };
+              next = await resetSetting(key);
+            }
+            const value = next.settings[key];
+            const derived = action !== "set" && (DERIVED_FLAG_KEYS as readonly string[]).includes(key) ? " (follows what is configured)" : "";
+            return { exitCode: 0, stdout: json ? JSON.stringify({ key, value }) : `${key} = ${show(value)}${derived}` };
           }
           default:
             return { exitCode: 1, stderr: usage };

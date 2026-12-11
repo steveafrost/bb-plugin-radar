@@ -3,18 +3,14 @@ import { createContext, useCallback, useContext, useDeferredValue, useEffect, us
 import {
   definePluginApp,
   experimental_NewThreadComposer as NewThreadComposer,
-  experimental_ProviderModelPicker as ProviderModelPicker,
   UrlLink,
   useBbNavigate,
   useRealtime,
   useRealtimeConnectionState,
   useRpc,
-  useSettings,
 } from "@get-bb/plugin-sdk/app";
 import type { DraftResult, HiddenEntry, Lane, LaneResult, RadarItem, RadarSnapshot, RebaseResult, ReviewContext, rpcContract, SlackContextView, SlackThreadView } from "./server";
 import type { ExperimentalBadge, NewThreadComposerProps, PluginNavPanelProps } from "@get-bb/plugin-sdk/app";
-import type { AiOverride } from "./ai";
-import type { ExperimentalProviderModelPickerValue } from "@get-bb/plugin-sdk/app";
 import { CATEGORY_LABEL, enabledSources, isReviewRequestLane, itemInView, laneInView, moveInView, SOURCE_LABEL, SOURCES, viewFrom, VIEWS, type Category, type Source, type View } from "./lanes";
 
 const sourceHint = (source: Source): string => {
@@ -28,7 +24,7 @@ const sourceHint = (source: Source): string => {
   return "github.com";
 };
 import { displayLabels } from "./lanes";
-import { hosts, readHosts, setHosts, type HostSettings } from "./hosts";
+import { hosts, setHosts } from "./hosts";
 import { describeScope, EMPTY_SCOPE, isActive, scopeCatalog, scopePredicate, type FocusState, type ScopeEntry, type ScopeFilter, type ScopeOp } from "./scope";
 import { Glyph, type GlyphName } from "./glyphs";
 import { slackRowMode, type SlackRowMode } from "./slack-row";
@@ -40,6 +36,7 @@ import { applyPending, createPendingOps, type PendingOp } from "./optimistic";
 import { askingStale, listableIn, matchesSearch, NO_KEYS, type Asking } from "./review-listed";
 import { createEscapeStack } from "./escape";
 import { normKey } from "./hidden";
+import { SETTINGS_SECTIONS } from "./settings-ui";
 import "./app.css";
 
 const escapes = createEscapeStack();
@@ -2033,152 +2030,8 @@ function RadarPage({ subPath }: PluginNavPanelProps) {
   );
 }
 
-function SourcesSettings() {
-  const { values, isLoading } = useSettings();
-  if (values === undefined) return <section className="radar-settings">{isLoading ? <p>Loading…</p> : <p>Settings unavailable.</p>}</section>;
-  // Use current settings, not labels from the board's last snapshot.
-  const { hosts: { delta, gitstream }, problems } = readHosts(values as HostSettings);
-  const gitstreamHint =
-    values.gitstreamHistory === true
-      ? "Set the Gitstream history repo and web URL to finish turning it on."
-      : "Turn on the Gitstream history toggle to read old Gitstream PRs.";
-  const rows: { id: Source; name: string; enabled: boolean; detail: string }[] = [
-    { id: "github", name: SOURCE_LABEL.github, enabled: true, detail: "Reads github.com with the GitHub CLI." },
-    {
-      id: "delta",
-      name: delta?.label ?? "Delta",
-      enabled: delta !== null,
-      detail: delta
-        ? `Reads ${delta.repo} with dt --host ${delta.host}.`
-        : "Set the Delta host name and repo to read a Delta repository.",
-    },
-    {
-      id: "gitstream",
-      name: gitstream?.label ?? "Gitstream history",
-      enabled: gitstream !== null,
-      detail: gitstream ? `Reads ${gitstream.repo} with gs as read-only history.` : gitstreamHint,
-    },
-  ];
-  return (
-    <section className="radar-settings">
-      <p>GitHub is always enabled. Lanes skip Delta and Gitstream history until each is configured.</p>
-      {rows.map((row) => (
-        <p key={row.id}><strong>{row.name}</strong> — {row.enabled ? "On" : "Off"}. {row.detail}</p>
-      ))}
-      {problems.length > 0 ? (
-        <div role="alert">
-          <p>Fix these settings to finish setup:</p>
-          {problems.map((problem) => <p key={problem}>{problem}</p>)}
-        </div>
-      ) : null}
-    </section>
-  );
-}
-
-function AiSettings() {
-  const rpc = useRpc<typeof rpcContract>();
-  const [selection, setSelection] = useState<AiOverride>(null);
-  const [status, setStatus] = useState("Loading…");
-  const [editing, setEditing] = useState(false);
-  const [ready, setReady] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
-  const mounted = useRef(true);
-  const latestStatus = useRef(0);
-  /** The AI status line; it changes with the override and with the fallback settings. */
-  const refreshStatus = useCallback(() => {
-    const token = ++latestStatus.current;
-    void rpc.call("radar_snapshot", null).then((snapshot) => {
-      if (mounted.current && latestStatus.current === token) setStatus((snapshot as RadarSnapshot).ai.detail);
-    }).catch(() => {
-      // Keep the last known status; the next change reads it again.
-    });
-  }, [rpc]);
-  useEffect(() => {
-    mounted.current = true;
-    const token = ++latestStatus.current;
-    void Promise.all([rpc.call("radar_ai_get", null), rpc.call("radar_snapshot", null)]).then(([value, snapshot]) => {
-      if (!mounted.current) return;
-      setSelection(value);
-      if (latestStatus.current === token) setStatus((snapshot as RadarSnapshot).ai.detail);
-      setReady(true);
-    }).catch((cause) => {
-      if (!mounted.current) return;
-      if (latestStatus.current === token) setStatus("");
-      setError(errorText(cause));
-    });
-    return () => { mounted.current = false; };
-  }, [rpc]);
-  useRealtime("radar-changed", refreshStatus);
-  async function save(next: AiOverride) {
-    setSaving(true);
-    try {
-      setSelection(await rpc.call("radar_ai_set", next));
-      setError("");
-      setEditing(false);
-      refreshStatus();
-    } catch (cause) {
-      setError(errorText(cause));
-    } finally {
-      setSaving(false);
-    }
-  }
-  const [draft, setDraft] = useState<ExperimentalProviderModelPickerValue>({ providerId: "", model: "", reasoningLevel: "medium" });
-  return (
-    <section className="radar-settings">
-      <p>Draft lanes and interpret focus using BB’s configured providers. On BB builds without that, Radar uses the AI fallback settings (endpoint, key variable, model).</p>
-      <p>
-        {selection
-          ? `${selection.providerId} / ${selection.model}${selection.reasoningLevel ? ` (${selection.reasoningLevel})` : ""}`
-          : "Use BB default"}
-      </p>
-      {status ? <p>{status}</p> : null}
-      <button
-        type="button"
-        className="radar-btn"
-        disabled={!ready || saving}
-        onClick={() => {
-          setDraft({
-            providerId: selection?.providerId ?? "",
-            model: selection?.model ?? "",
-            reasoningLevel:
-              (selection?.reasoningLevel as ExperimentalProviderModelPickerValue["reasoningLevel"] | undefined) ??
-              "medium",
-          });
-          setEditing(true);
-        }}
-      >
-        Choose override
-      </button>
-      {selection ? <button type="button" className="radar-btn" disabled={saving} onClick={() => void save(null)}>Use BB default</button> : null}
-      {editing ? (
-        <div>
-          <ProviderModelPicker value={draft} onChange={setDraft} disabled={saving} />
-          <button
-            type="button"
-            className="radar-btn"
-            disabled={saving || !draft.providerId || !draft.model}
-            onClick={() =>
-              void save({
-                providerId: draft.providerId,
-                model: draft.model,
-                reasoningLevel: draft.reasoningLevel || undefined,
-              })
-            }
-          >
-            Save override
-          </button>
-          <button type="button" className="radar-btn" disabled={saving} onClick={() => setEditing(false)}>Cancel</button>
-        </div>
-      ) : null}
-      {error ? <p role="alert">{error}</p> : null}
-    </section>
-  );
-}
-
 export default definePluginApp((app) => {
-  app.slots.settingsSection({ id: "sources", title: "Sources", component: SourcesSettings });
-  app.slots.settingsSection({ id: "ai-focus", title: "AI & focus", component: AiSettings });
+  for (const section of SETTINGS_SECTIONS) app.slots.settingsSection({ ...section });
   app.slots.navPanel({
     headerContent: RadarHeader,
     id: "board",
