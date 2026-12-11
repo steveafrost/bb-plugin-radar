@@ -56,3 +56,54 @@ export function applyPending(snapshot: RadarSnapshot, ops: Iterable<PendingOp>):
   }
   return next;
 }
+
+/**
+ * The ops shown before the server answered, each with the request number (`token`) it was sent
+ * under. An op stays applied until a snapshot that covers it is shown:
+ *
+ * - its own answer, when that is still the newest request; or
+ * - the answer of a newer request, once the op's own call has succeeded.
+ *
+ * An op whose answer was discarded as superseded is therefore kept until the newer snapshot
+ * lands, so the item it hid or marked seen does not flash back in between. A failed op is
+ * removed at once, which reverts it.
+ */
+export function createPendingOps() {
+  const ops = new Map<PendingOp, { token: number; resolved: boolean }>();
+  /** The newest request whose snapshot was shown. */
+  let shown = 0;
+  const waiting = () => [...ops.values()].some((entry) => entry.resolved);
+  return {
+    /** Ops to re-apply on the server snapshot, in the order they were sent. */
+    list: (): PendingOp[] => [...ops.keys()],
+    get size() {
+      return ops.size;
+    },
+    add(op: PendingOp, token: number): void {
+      ops.set(op, { token, resolved: false });
+    },
+    /** The snapshot of request `token` is about to be shown: ops it covers are done. */
+    applied(token: number): void {
+      shown = Math.max(shown, token);
+      for (const [op, entry] of ops) if (entry.resolved && entry.token <= token) ops.delete(op);
+    },
+    /**
+     * The op's call succeeded. True when its answer was superseded and no newer request is
+     * still out to cover it: the caller must read the board again, and the op stays until then.
+     */
+    succeeded(op: PendingOp, newestToken: number): boolean {
+      const entry = ops.get(op);
+      if (entry === undefined) return false;
+      entry.resolved = true;
+      return newestToken !== entry.token && shown >= newestToken;
+    },
+    /**
+     * The op's call failed: it is reverted. True when ops that succeeded but were superseded
+     * still wait for a snapshot, so the caller reads the board again to settle them.
+     */
+    failed(op: PendingOp): boolean {
+      ops.delete(op);
+      return waiting();
+    },
+  };
+}

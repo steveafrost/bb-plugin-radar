@@ -64,7 +64,8 @@ export function summarizeLane(lane: Partial<Lane>): string {
   if (sources.length === 1) tail.push(`${SOURCE_LABEL[sources[0]!]} only`);
   else if (sources.length > 1) tail.push(`${sources.length} sources`);
   const days = lane.filter?.updatedWithinDays;
-  if (days !== undefined) tail.push(`updated in ${days}d`);
+  // The editor can hold text that is not a number yet; never print "updated in nulld".
+  if (typeof days === "number" && Number.isFinite(days)) tail.push(`updated in ${days}d`);
   if (lane.filter?.excludeDrafts || gs?.draft === false || parsed.some((q) => q.negated && q.key === "is" && q.value === "draft")) {
     tail.push("no drafts");
   }
