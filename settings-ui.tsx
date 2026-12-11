@@ -74,21 +74,27 @@ function scheduleReload(rpc: Rpc): void {
 /** Shows the change at once, then the server's answer; a refused change is put back and rethrown. */
 async function saveSettings(rpc: Rpc, patch: RadarSettingsPatch): Promise<void> {
   const before = state.view;
-  generation += 1;
+  const token = ++generation;
   if (before !== null) emit({ view: { ...before, settings: { ...before.settings, ...patch } }, error: "" });
   try {
     const view = (await rpc.call("radar_settings_set", patch)) as RadarSettingsView;
-    generation += 1;
-    emit({ view, error: "" });
+    if (token === generation) emit({ view, error: "" });
+    else scheduleReload(rpc);
   } catch (cause) {
-    generation += 1;
-    if (before !== null) emit({ view: before, error: "" });
+    if (token === generation && before !== null) emit({ view: before, error: "" });
     scheduleReload(rpc);
     throw cause;
   }
 }
 
-type Ctx = { view: RadarSettingsView; settings: Settings; save: (patch: RadarSettingsPatch) => Promise<void>; rpc: Rpc; reload: () => void };
+/** Reads the latest view straight into the shared store (used after `radar_ai_set`). */
+async function refreshViewNow(rpc: Rpc): Promise<void> {
+  const token = ++generation;
+  const view = (await rpc.call("radar_settings_get", null)) as RadarSettingsView;
+  if (token === generation) emit({ view, error: "" });
+}
+
+type Ctx = { view: RadarSettingsView; settings: Settings; save: (patch: RadarSettingsPatch) => Promise<void>; rpc: Rpc; refreshNow: () => Promise<void> };
 
 function useRadarSettings(): { ctx: Ctx | null; error: string } {
   const rpc = useRpc<typeof rpcContract>();
@@ -98,13 +104,18 @@ function useRadarSettings(): { ctx: Ctx | null; error: string } {
     if (retained === 1) fetchView(rpc);
     return () => {
       retained -= 1;
+      if (retained === 0 && reloadTimer !== undefined) {
+        clearTimeout(reloadTimer);
+        reloadTimer = undefined;
+      }
     };
   }, [rpc]);
   const reload = useCallback(() => scheduleReload(rpc), [rpc]);
   useRealtime("radar-changed", reload);
   const save = useCallback((patch: RadarSettingsPatch) => saveSettings(rpc, patch), [rpc]);
+  const refreshNow = useCallback(() => refreshViewNow(rpc), [rpc]);
   const { view, error } = snapshot;
-  return { ctx: view === null ? null : { view, settings: view.settings, save, rpc, reload }, error };
+  return { ctx: view === null ? null : { view, settings: view.settings, save, rpc, refreshNow }, error };
 }
 
 // ---- Autosave feedback for one control.
@@ -375,29 +386,33 @@ function ModelRow(props: {
 }) {
   const { label, description, current, initial, chooseLabel, custom, onSave } = props;
   const [editing, setEditing] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
+  const [status, setStatus] = useState<SaveStatus>(IDLE);
   const [draft, setDraft] = useState<ExperimentalProviderModelPickerValue>({ providerId: "", model: "", reasoningLevel: "medium" });
   const mounted = useRef(true);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
+      clearTimeout(timer.current);
     };
   }, []);
   async function save(next: Picked | null) {
-    setSaving(true);
+    clearTimeout(timer.current);
+    setStatus({ kind: "saving", message: "" });
     try {
       await onSave(next);
       if (!mounted.current) return;
-      setError("");
       setEditing(false);
+      setStatus({ kind: "saved", message: "" });
+      timer.current = setTimeout(() => {
+        if (mounted.current) setStatus(IDLE);
+      }, SAVED_MS);
     } catch (cause) {
-      if (mounted.current) setError(errorText(cause));
-    } finally {
-      if (mounted.current) setSaving(false);
+      if (mounted.current) setStatus({ kind: "error", message: errorText(cause) });
     }
   }
+  const saving = status.kind === "saving";
   const isDefault = current === null && custom === undefined;
   return (
     <>
@@ -409,7 +424,7 @@ function ModelRow(props: {
             {description ? <span className="radar-srow__more">{description}</span> : null}
           </>
         }
-        status={error ? { kind: "error", message: error } : IDLE}
+        status={status}
       >
         <button
           type="button"
@@ -572,7 +587,7 @@ function ReviewsBody({ ctx }: { ctx: Ctx }) {
 }
 
 function AiFocusBody({ ctx }: { ctx: Ctx }) {
-  const { view, rpc, reload } = ctx;
+  const { view, rpc, refreshNow } = ctx;
   const override: AiOverride = view.aiOverride;
   return (
     <Card>
@@ -584,7 +599,7 @@ function AiFocusBody({ ctx }: { ctx: Ctx }) {
         chooseLabel="Choose override"
         onSave={async (next) => {
           await rpc.call("radar_ai_set", next);
-          reload();
+          await refreshNow();
         }}
       />
       <TextRow ctx={ctx} name="areaRepo" label="Area monorepo" placeholder="owner/name" description="Monorepo whose //path labels become Focus areas." />

@@ -1576,6 +1576,9 @@
   flex: 1 1 200px;
   min-width: 0;
 }
+.radar-srow--stacked .radar-srow__text {
+  flex: none;
+}
 .radar-srow__head {
   display: flex;
   align-items: baseline;
