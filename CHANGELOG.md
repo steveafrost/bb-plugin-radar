@@ -2,7 +2,7 @@
 
 Notable changes to Radar, newest first. Source releases are tagged `vX.Y.Z`.
 
-## Unreleased
+## 0.5.9 (2026-12-11)
 
 ### Changed
 
