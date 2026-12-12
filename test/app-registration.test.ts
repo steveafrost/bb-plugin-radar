@@ -32,7 +32,7 @@ describe("app registrations", () => {
     appDefinition.setup(builder);
 
     expect(contentScripts).toHaveLength(0);
-    expect(settingsSections.map((section) => section.id)).toEqual(["sources", "ai-focus"]);
+    expect(settingsSections.map((section) => section.id)).toEqual(["sources", "reviews", "ai-focus", "slack", "advanced"]);
     expect(navPanels).toHaveLength(1);
     const board = navPanels[0]!;
     expect(board.id).toBe("board");

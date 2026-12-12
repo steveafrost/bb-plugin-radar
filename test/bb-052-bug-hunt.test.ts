@@ -133,7 +133,8 @@ describe("2. a review lane with no live source is not a full read", () => {
     const { default: plugin } = await import("../server");
     const next = await first.harness.reload(plugin);
     // Delta is switched off: the lane has no live source, so nothing was read at all.
-    await next.harness.setSettings({ deltaHost: "", deltaRepo: "" });
+    // After the first boot settings live in Radar's own storage, not in bb.settings.
+    await next.harness.callRpc("radar_settings_set", { deltaHost: "", deltaRepo: "" });
     await next.harness.callRpc("radar_refresh", null);
     await next.harness.callRpc("radar_refresh", null);
     expect(seenKeys(next.bb)).toEqual(["delta:acme/mono#5", "delta:acme/mono#6"]);

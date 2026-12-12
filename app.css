@@ -1530,3 +1530,321 @@
   flex: none;
   white-space: nowrap;
 }
+
+/* ---- Settings page: grouped cards in BB's own settings idiom. ---- */
+.radar-sset {
+  color: var(--r-text);
+  font-family: var(--font-sans, -apple-system, sans-serif);
+  font-size: var(--text-sm, 0.8125rem);
+  line-height: 1.4;
+}
+.radar-sset *,
+.radar-sset *::before,
+.radar-sset *::after {
+  box-sizing: border-box;
+}
+.radar-sset p {
+  margin: 0;
+}
+.radar-sset__state {
+  color: var(--r-muted);
+  font-size: 12px;
+}
+.radar-scard {
+  background: var(--card, var(--r-surface));
+  border: 1px solid var(--r-line);
+  border-radius: var(--r-radius);
+  overflow: hidden;
+}
+.radar-scard > * + * {
+  border-top: 1px solid var(--r-line);
+}
+.radar-srow {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  padding: 10px 14px;
+  min-height: 48px;
+}
+.radar-srow--stacked {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+.radar-srow__text {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+.radar-srow--stacked .radar-srow__text {
+  flex: none;
+}
+.radar-srow__head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.radar-srow__label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--r-text);
+}
+.radar-srow__desc {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--r-faint);
+  overflow-wrap: anywhere;
+}
+.radar-srow__more {
+  display: block;
+  margin-top: 2px;
+}
+.radar-srow__error {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--r-fail-text);
+  overflow-wrap: anywhere;
+}
+.radar-srow__control {
+  flex: 0 1 auto;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+.radar-srow--stacked .radar-srow__control {
+  justify-content: stretch;
+}
+.radar-srow__unit {
+  font-size: 12px;
+  color: var(--r-faint);
+}
+.radar-ssaved {
+  font-size: 11px;
+  color: var(--r-faint);
+}
+
+/* Fields a toggle reveals: recessed and ruled on the left, so they read as part of the row above. */
+.radar-sgroup {
+  margin: 0;
+  padding: 2px 0 2px 12px;
+  border-left: 2px solid var(--r-line);
+  background: var(--surface-recessed, color-mix(in oklab, var(--r-fill) 35%, transparent));
+}
+.radar-sgroup > * + * {
+  border-top: 1px solid color-mix(in oklab, var(--r-line) 60%, transparent);
+}
+.radar-sgroup .radar-srow {
+  min-height: 44px;
+  padding: 8px 14px 8px 10px;
+}
+.radar-ssub {
+  margin: 0;
+  padding: 10px 14px 4px 10px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--r-muted);
+}
+.radar-ssub + * {
+  border-top: 0;
+}
+
+.radar-sinput,
+.radar-sselect {
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--r-line);
+  border-radius: var(--r-radius-sm);
+  background: var(--background, var(--r-surface));
+  color: var(--r-text);
+  font: inherit;
+  font-size: 13px;
+}
+.radar-sinput {
+  width: 240px;
+  max-width: 100%;
+}
+.radar-sinput.radar-mono {
+  font-family: var(--r-mono);
+  font-size: 12px;
+}
+.radar-sinput--area {
+  width: 100%;
+  height: auto;
+  min-height: 64px;
+  padding: 6px 8px;
+  line-height: 1.4;
+  resize: vertical;
+}
+.radar-sinput--number {
+  width: 84px;
+}
+.radar-sinput::placeholder {
+  color: var(--r-faint);
+  opacity: 0.8;
+}
+.radar-sinput:focus-visible,
+.radar-sselect:focus-visible,
+.radar-switch:focus-visible,
+.radar-sdisclosure:focus-visible {
+  outline: 2px solid var(--ring, var(--r-accent));
+  outline-offset: 1px;
+}
+.radar-sinput[aria-invalid="true"] {
+  border-color: var(--r-fail);
+}
+.radar-snumber {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.radar-switch {
+  position: relative;
+  flex: none;
+  width: 32px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid var(--r-line);
+  border-radius: 999px;
+  background: var(--r-fill);
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+.radar-switch::after {
+  content: "";
+  position: absolute;
+  top: 1px;
+  left: 1px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--r-muted);
+  transition: transform 0.15s ease, background-color 0.15s ease;
+}
+.radar-switch[aria-checked="true"] {
+  background: var(--r-accent);
+  border-color: var(--r-accent);
+}
+.radar-switch[aria-checked="true"]::after {
+  transform: translateX(14px);
+  background: var(--primary-foreground, white);
+}
+.radar-switch:disabled {
+  cursor: default;
+  opacity: 0.7;
+}
+
+.radar-spill {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--r-line);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--r-muted);
+  white-space: nowrap;
+}
+.radar-spill--on {
+  color: var(--success, var(--r-accent));
+  border-color: color-mix(in oklab, var(--success, var(--r-accent)) 40%, transparent);
+  background: color-mix(in oklab, var(--success, var(--r-accent)) 10%, transparent);
+}
+.radar-spill--warn {
+  color: var(--warning, var(--r-fail-text));
+  border-color: color-mix(in oklab, var(--warning, var(--r-fail)) 40%, transparent);
+  background: color-mix(in oklab, var(--warning, var(--r-fail)) 10%, transparent);
+}
+
+.radar-sinfo,
+.radar-snote {
+  padding: 8px 14px;
+  font-size: 12px;
+  color: var(--r-muted);
+}
+.radar-sgroup .radar-snote {
+  padding-left: 10px;
+}
+.radar-snote--problem {
+  color: var(--r-fail-text);
+}
+.radar-spicker {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 14px;
+  background: var(--surface-recessed, color-mix(in oklab, var(--r-fill) 35%, transparent));
+}
+
+.radar-sdisclosure {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 10px 14px;
+  border: 0;
+  border-top: 1px solid var(--r-line);
+  background: transparent;
+  color: var(--r-text);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+.radar-sdisclosure:hover {
+  background: color-mix(in oklab, var(--r-fill) 50%, transparent);
+}
+.radar-sdisclosure__chevron {
+  width: 6px;
+  height: 6px;
+  margin: 0 3px 0 2px;
+  border-right: 1.5px solid var(--r-muted);
+  border-bottom: 1.5px solid var(--r-muted);
+  transform: rotate(-45deg);
+  transition: transform 0.15s ease;
+}
+.radar-sdisclosure[aria-expanded="true"] .radar-sdisclosure__chevron {
+  transform: rotate(45deg);
+}
+.radar-sbadge {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--r-fill);
+  color: var(--r-muted);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+@media (max-width: 560px) {
+  .radar-srow {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .radar-srow__text {
+    flex-basis: 100%;
+  }
+  .radar-srow__control {
+    justify-content: flex-start;
+    width: 100%;
+  }
+  .radar-sinput {
+    width: 100%;
+  }
+  .radar-sinput--number {
+    width: 84px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .radar-switch,
+  .radar-switch::after,
+  .radar-sdisclosure__chevron {
+    transition: none;
+  }
+}

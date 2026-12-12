@@ -77,7 +77,18 @@ Under **AI & focus** in Radar’s plugin settings, **Use BB default** leaves the
 
 AI execution uses a BB build exposing `experimental_ai.complete`, or the fallback above. API availability does not guarantee the chosen model supports text completion; provider failures are surfaced. With neither, drafting is unavailable with an explicit explanation. Focus retains repo/area name matching and all manual controls, including when AI execution fails. Settings labels distinguish **AI & focus**, **Sources**, **Refresh & retention**, **Review workflows**, and **Auto review**; this SDK has no grouped setting descriptors.
 
-`bb plugin config radar set <key> <value>`: `refreshSeconds` (min 30, default 90),
+The Settings page (Settings → Plugins → Radar) covers every setting. From the CLI:
+
+```sh
+bb radar config [list] [--json]      # every setting and its value
+bb radar config get <key> [--json]
+bb radar config set <key> <value>    # validated and applied at once; true/false for on/off settings
+bb radar config unset <key>          # back to the default (also: reset)
+```
+
+`bb plugin config radar` has no keys any more; use `bb radar config`. `deltaEnabled` / `slackEnabled` switch Delta / Slack context off without clearing what is configured; setting `deltaHost`, `deltaRepo` or `slackMcpUrl` switches that feature back on.
+
+Keys: `refreshSeconds` (min 30, default 90),
 `maxAgeDays` (default 60, 0 = no limit), `ghPath`;
 Delta `deltaHost`, `deltaRepo` (empty = off), `deltaLabel`, `dtPath`, `deltaCheckout` (absolute path of a checkout whose origin is Delta; turns on Rebase);
 Gitstream history (read-only, off by default) `gitstreamHistory` (true to show it), `gitstreamRepo`, `gitstreamWebUrl`, `gitstreamLabel`, `gsPath`;
