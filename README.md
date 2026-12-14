@@ -179,7 +179,9 @@ The plugin targets BB 0.49 or newer and Plugin SDK 0.6.132. The SDK does not dec
 
 Radar needs `gh` signed in on the bb host. Everything else is in
 **Settings → Plugins → Radar**, which covers every setting below in five sections
-(**Sources**, **Reviews**, **AI & focus**, **Slack context**, **Refresh & advanced**).
+(**Sources**, **Refresh & advanced**, **Reviews**, **Slack context**, **AI & focus**).
+Switches and presets save immediately. Text fields save when you leave them or press Enter
+(Cmd/Ctrl+Enter for lane drafting notes). Model choices have a separate Save button.
 The same keys work from the CLI: `bb radar config` lists them, and
 `bb radar config get <key>`, `set <key> <value>` and `unset <key>` read, change and reset one.
 A change is validated and applied at once.
