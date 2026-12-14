@@ -215,8 +215,8 @@ function Row(props: { id?: string; label: string; description?: ReactNode; statu
   );
 }
 
-function Pill({ tone, children }: { tone: "on" | "warn"; children: ReactNode }) {
-  return <span className={`radar-spill radar-spill--${tone}`}>{children}</span>;
+function NeedsSetup() {
+  return <span className="radar-sneeds-setup">Needs setup</span>;
 }
 
 function Notes({ items, alert = false }: { items: readonly string[]; alert?: boolean }) {
@@ -535,16 +535,14 @@ function SourcesBody({ ctx }: { ctx: Ctx }) {
       {view.migratedThisBoot ? (
         <p className="radar-sinfo">Existing settings were migrated here. Reload Radar once to hide the legacy Configuration block above.</p>
       ) : null}
-      <Row label="GitHub" description="Sign in on the BB host with gh auth login.">
-        <Pill tone="on">On</Pill>
-      </Row>
+      <Row label="GitHub" description="Radar always uses GitHub. Sign in on the BB host with gh auth login." />
       <SwitchRow
         ctx={ctx}
         label="Delta"
         description={delta !== null && settings.deltaEnabled ? `${delta.repo} on ${delta.host} via dt` : "Read PRs and issues with dt."}
         checked={settings.deltaEnabled}
         patch={(on) => ({ deltaEnabled: on })}
-        before={settings.deltaEnabled && !delta ? <Pill tone="warn">Needs setup</Pill> : null}
+        before={settings.deltaEnabled && !delta ? <NeedsSetup /> : null}
       />
       {settings.deltaEnabled ? (
         <Group label="Delta">
@@ -566,7 +564,7 @@ function SourcesBody({ ctx }: { ctx: Ctx }) {
         ctx={ctx}
         label="Gitstream history"
         description="Browse older PRs with gs. Read-only."
-        before={settings.gitstreamHistory && !gitstream ? <Pill tone="warn">Needs setup</Pill> : null}
+        before={settings.gitstreamHistory && !gitstream ? <NeedsSetup /> : null}
         checked={settings.gitstreamHistory}
         patch={(on) => ({ gitstreamHistory: on })}
       />
@@ -659,7 +657,7 @@ function SlackBody({ ctx }: { ctx: Ctx }) {
         description="Find open PRs and issues in public channels. Posting requires confirmation."
         checked={settings.slackEnabled}
         patch={(on) => ({ slackEnabled: on })}
-        before={settings.slackEnabled && missing.length > 0 ? <Pill tone="warn">Needs setup</Pill> : null}
+        before={settings.slackEnabled && missing.length > 0 ? <NeedsSetup /> : null}
       />
       {settings.slackEnabled ? (
         <Group label="Slack context">

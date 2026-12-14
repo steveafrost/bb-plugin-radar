@@ -1754,26 +1754,17 @@
   opacity: 0.7;
 }
 
-.radar-spill {
+.radar-sneeds-setup {
   display: inline-flex;
   align-items: center;
   height: 20px;
   padding: 0 8px;
   border-radius: 999px;
-  border: 1px solid var(--r-line);
+  border: 1px solid color-mix(in oklab, var(--warning, var(--r-fail)) 40%, transparent);
   font-size: 11px;
   font-weight: 500;
-  color: var(--r-muted);
   white-space: nowrap;
-}
-.radar-spill--on {
-  color: var(--success-text, var(--r-text));
-  border-color: color-mix(in oklab, var(--success, var(--r-accent)) 40%, transparent);
-  background: color-mix(in oklab, var(--success, var(--r-accent)) 10%, transparent);
-}
-.radar-spill--warn {
   color: var(--warning-text, var(--r-text));
-  border-color: color-mix(in oklab, var(--warning, var(--r-fail)) 40%, transparent);
   background: color-mix(in oklab, var(--warning, var(--r-fail)) 10%, transparent);
 }
 

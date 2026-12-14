@@ -74,6 +74,20 @@ it("keeps all five cards, switches and polling controls visible without setup cl
   }
 });
 
+it("uses switches alone for on/off state and only flags incomplete setup", async () => {
+  const { user } = await mount();
+  expect(screen.getByText(/Radar always uses GitHub/)).toBeTruthy();
+  expect(screen.queryByRole("switch", { name: "GitHub" })).toBeNull();
+  const switches = screen.getAllByRole("switch");
+  expect(switches).toHaveLength(4);
+  for (const checked of [false, true]) {
+    if (checked) for (const toggle of switches) await user.click(toggle);
+    expect(screen.queryAllByText(/^(on|off)$/i)).toHaveLength(0);
+    expect(screen.getAllByRole("switch", { checked })).toHaveLength(4);
+    expect(screen.queryAllByText("Needs setup")).toHaveLength(checked ? 3 : 0);
+  }
+});
+
 it("opens Advanced by keyboard, links errors to drafts and returns focus after picker cancellation", async () => {
   const { user } = await mount();
   const advanced = screen.getByRole("button", { name: "Advanced" });
