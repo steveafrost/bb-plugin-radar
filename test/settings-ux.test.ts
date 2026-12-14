@@ -211,7 +211,35 @@ describe("startup migration out of bb.settings", () => {
     expect(secondView.hosts).toEqual(firstView.hosts);
     expect(await stored(second)).toEqual(expected);
     const snap = await snapshot(second);
+    await setView(second, { refreshSeconds: 45 });
+    expect(await stored(await reload(second))).toEqual({ ...expected, refreshSeconds: 45 });
     expect(snap).toMatchObject({ autoReview: true, maxAgeDays: 14, skills: { reviewSkill: "code-review" }, slack: { enabled: true } });
+  });
+
+  it("round-trips 0.5.9 KV without re-importing legacy values or clearing disabled features", async () => {
+    setState({});
+    const host = createFakePluginHost({ pluginId: "radar", settings: { reviewSkill: "legacy" } as never });
+    const fixture = {
+      ...DEFAULT_RADAR_SETTINGS, ...DELTA, ...SLACK,
+      ghPath: join(tools, "gh"), dtPath: join(tools, "dt"), gsPath: "/custom/gs",
+      deltaEnabled: false, slackEnabled: false, deltaLabel: "World", deltaCheckout: "~/src/world",
+      gitstreamRepo: "org/history", gitstreamWebUrl: "https://history.example.com", gitstreamLabel: "Archive",
+      gitstreamReviewSkill: "history", reviewSection: "", reviewSkill: "review", triageSkill: "issues",
+      autoReviewModel: "pi/example medium", autoReviewSkills: "one, two", draftNotes: "one\ntwo",
+      areaRepo: "org/world", aiBaseUrl: "https://ai.example.com", aiKeyEnv: "TEST_KEY", aiModel: "example",
+      refreshSeconds: 47, maxAgeDays: 0, slackSweepMinutes: 33,
+    };
+    await host.bb.storage.kv.set("settingsMigratedV1", true);
+    await host.bb.storage.kv.set("radarSettings", fixture);
+    const first = await boot({}, [], { host });
+    expect(Object.keys(first.harness.registrations.settingsDescriptors)).toHaveLength(0);
+    expect((await getView(first)).settings).toEqual(fixture);
+    await Promise.all([setView(first, { reviewSection: "  Work  " }), setView(first, { autoReview: true })]);
+    const next = await reload(first);
+    const expected = { ...fixture, reviewSection: "Work", autoReview: true };
+    expect(await stored(next)).toEqual(expected);
+    expect((await getView(next)).settings).toEqual(expected);
+    expect(JSON.parse((await cli(next, "config", "list", "--json")).stdout!)).toEqual(expected);
   });
 
   it("what kv already holds wins over the legacy value", async () => {

@@ -1533,39 +1533,49 @@
 
 /* ---- Settings page: grouped cards in BB's own settings idiom. ---- */
 .radar-sset {
+  --r-text: var(--foreground);
+  --r-xs: var(--text-xs, 0.75rem);
   color: var(--r-text);
   font-family: var(--font-sans, -apple-system, sans-serif);
   font-size: var(--text-sm, 0.8125rem);
-  line-height: 1.4;
+  line-height: var(--text-sm--line-height, 1.43);
 }
 .radar-sset *,
 .radar-sset *::before,
 .radar-sset *::after {
   box-sizing: border-box;
 }
-.radar-sset p {
+.radar-sset :where(p) {
   margin: 0;
 }
 .radar-sset__state {
   color: var(--r-muted);
-  font-size: 12px;
+  font-size: var(--r-xs);
 }
 .radar-scard {
   background: var(--card, var(--r-surface));
   border: 1px solid var(--r-line);
-  border-radius: var(--r-radius);
-  overflow: hidden;
+  border-radius: var(--radius, var(--r-radius));
+  /* BB Settings: rounded-lg border border-border bg-card px-4 py-3.5 */
+  padding: 0.875rem 1rem;
+  container: radar-settings / inline-size;
+  overflow-wrap: anywhere;
 }
-.radar-scard > * + * {
+.radar-scard > * + :not(.radar-sgroup, .radar-spicker) {
   border-top: 1px solid var(--r-line);
 }
 .radar-srow {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  gap: 16px;
-  padding: 10px 14px;
-  min-height: 48px;
+  gap: 0.75rem;
+  padding: 0.625rem 0;
+}
+.radar-scard > :first-child {
+  padding-top: 0;
+}
+.radar-scard > :last-child {
+  padding-bottom: 0;
 }
 .radar-srow--stacked {
   flex-direction: column;
@@ -1573,7 +1583,7 @@
   gap: 8px;
 }
 .radar-srow__text {
-  flex: 1 1 200px;
+  flex: 1;
   min-width: 0;
 }
 .radar-srow--stacked .radar-srow__text {
@@ -1581,18 +1591,20 @@
 }
 .radar-srow__head {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
   gap: 8px;
 }
 .radar-srow__label {
-  font-size: 13px;
+  font-size: inherit;
   font-weight: 500;
   color: var(--r-text);
 }
 .radar-srow__desc {
-  margin-top: 2px;
-  font-size: 12px;
-  color: var(--r-faint);
+  margin-top: 0.125rem;
+  font-size: var(--r-xs);
+  line-height: 1.375;
+  color: color-mix(in oklab, var(--r-faint) 75%, transparent);
   overflow-wrap: anywhere;
 }
 .radar-srow__more {
@@ -1601,12 +1613,12 @@
 }
 .radar-srow__error {
   margin-top: 4px;
-  font-size: 12px;
+  font-size: var(--r-xs);
   color: var(--r-fail-text);
   overflow-wrap: anywhere;
 }
 .radar-srow__control {
-  flex: 0 1 auto;
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: flex-end;
@@ -1619,37 +1631,41 @@
   justify-content: stretch;
 }
 .radar-srow__unit {
-  font-size: 12px;
+  font-size: var(--r-xs);
   color: var(--r-faint);
+}
+.radar-ssaved:empty {
+  position: absolute;
 }
 .radar-ssaved {
   font-size: 11px;
   color: var(--r-faint);
 }
 
-/* Fields a toggle reveals: recessed and ruled on the left, so they read as part of the row above. */
+/* Native nested rows share the parent surface and use a single inset hairline. */
 .radar-sgroup {
-  margin: 0;
-  padding: 2px 0 2px 12px;
-  border-left: 2px solid var(--r-line);
-  background: var(--surface-recessed, color-mix(in oklab, var(--r-fill) 35%, transparent));
+  margin: 0 0 0.625rem 0.5rem;
+  padding-left: 1rem;
+  border-left: 1px solid var(--r-line);
 }
-.radar-sgroup > * + * {
-  border-top: 1px solid color-mix(in oklab, var(--r-line) 60%, transparent);
+.radar-sgroup:last-child {
+  margin-bottom: 0;
 }
 .radar-sgroup .radar-srow {
-  min-height: 44px;
-  padding: 8px 14px 8px 10px;
+  padding: 0.25rem 0;
+}
+.radar-sgroup .radar-srow__label {
+  font-weight: 400;
 }
 .radar-ssub {
   margin: 0;
-  padding: 10px 14px 4px 10px;
-  font-size: 11px;
+  padding: 0.625rem 0 0.25rem;
+  font-size: var(--r-xs);
   font-weight: 500;
   color: var(--r-muted);
 }
-.radar-ssub + * {
-  border-top: 0;
+.radar-ssub:first-child {
+  padding-top: 0;
 }
 
 .radar-sinput,
@@ -1661,7 +1677,6 @@
   background: var(--background, var(--r-surface));
   color: var(--r-text);
   font: inherit;
-  font-size: 13px;
 }
 .radar-sinput {
   width: 240px;
@@ -1669,7 +1684,7 @@
 }
 .radar-sinput.radar-mono {
   font-family: var(--r-mono);
-  font-size: 12px;
+  font-size: var(--r-xs);
 }
 .radar-sinput--area {
   width: 100%;
@@ -1686,6 +1701,7 @@
   color: var(--r-faint);
   opacity: 0.8;
 }
+.radar-sset .radar-btn:focus-visible,
 .radar-sinput:focus-visible,
 .radar-sselect:focus-visible,
 .radar-switch:focus-visible,
@@ -1733,7 +1749,7 @@
   transform: translateX(14px);
   background: var(--primary-foreground, white);
 }
-.radar-switch:disabled {
+.radar-switch[aria-disabled="true"] {
   cursor: default;
   opacity: 0.7;
 }
@@ -1751,24 +1767,21 @@
   white-space: nowrap;
 }
 .radar-spill--on {
-  color: var(--success, var(--r-accent));
+  color: var(--success-text, var(--r-text));
   border-color: color-mix(in oklab, var(--success, var(--r-accent)) 40%, transparent);
   background: color-mix(in oklab, var(--success, var(--r-accent)) 10%, transparent);
 }
 .radar-spill--warn {
-  color: var(--warning, var(--r-fail-text));
+  color: var(--warning-text, var(--r-text));
   border-color: color-mix(in oklab, var(--warning, var(--r-fail)) 40%, transparent);
   background: color-mix(in oklab, var(--warning, var(--r-fail)) 10%, transparent);
 }
 
 .radar-sinfo,
 .radar-snote {
-  padding: 8px 14px;
-  font-size: 12px;
+  padding: 0.5rem 0;
+  font-size: var(--r-xs);
   color: var(--r-muted);
-}
-.radar-sgroup .radar-snote {
-  padding-left: 10px;
 }
 .radar-snote--problem {
   color: var(--r-fail-text);
@@ -1778,8 +1791,11 @@
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
-  padding: 10px 14px;
-  background: var(--surface-recessed, color-mix(in oklab, var(--r-fill) 35%, transparent));
+  padding: 0.625rem 0;
+  min-width: 0;
+}
+.radar-spicker > * {
+  max-width: 100%;
 }
 
 .radar-sdisclosure {
@@ -1787,13 +1803,11 @@
   align-items: center;
   gap: 8px;
   width: 100%;
-  padding: 10px 14px;
+  padding: 0.625rem 0;
   border: 0;
-  border-top: 1px solid var(--r-line);
   background: transparent;
   color: var(--r-text);
   font: inherit;
-  font-size: 13px;
   font-weight: 500;
   text-align: left;
   cursor: pointer;
@@ -1822,17 +1836,18 @@
   font-weight: 500;
 }
 
-@media (max-width: 560px) {
-  .radar-srow {
-    flex-wrap: wrap;
+@container radar-settings (width < 30rem) {
+  .radar-srow:has(input, select, .radar-btn) {
+    flex-direction: column;
+    align-items: stretch;
     gap: 8px;
   }
-  .radar-srow__text {
-    flex-basis: 100%;
-  }
-  .radar-srow__control {
+  .radar-srow__control:has(input, select, .radar-btn) {
     justify-content: flex-start;
     width: 100%;
+  }
+  .radar-srow__control:has(.radar-switch) {
+    max-width: 45%;
   }
   .radar-sinput {
     width: 100%;

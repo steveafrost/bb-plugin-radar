@@ -39,8 +39,15 @@ let retained = 0;
 let generation = 0;
 let reloadTimer: ReturnType<typeof setTimeout> | undefined;
 
+// A realtime read or another row's response may arrive while a switch is saving.
+// Each control saves a single field. A new submission supersedes its earlier request.
+const pending = new Map<string, RadarSettingsPatch>();
+let confirmed: StoreState = state;
 function emit(next: StoreState): void {
-  state = next;
+  confirmed = next;
+  state = next.view && pending.size
+    ? { ...next, view: { ...next.view, settings: Object.assign({}, next.view.settings, ...pending.values()) } }
+    : next;
   for (const listener of listeners) listener();
 }
 function subscribe(listener: () => void): () => void {
@@ -73,15 +80,21 @@ function scheduleReload(rpc: Rpc): void {
 
 /** Shows the change at once, then the server's answer; a refused change is put back and rethrown. */
 async function saveSettings(rpc: Rpc, patch: RadarSettingsPatch): Promise<void> {
-  const before = state.view;
   const token = ++generation;
-  if (before !== null) emit({ view: { ...before, settings: { ...before.settings, ...patch } }, error: "" });
+  const key = Object.keys(patch)[0]!;
+  pending.set(key, patch);
+  const settle = () => {
+    if (pending.get(key) === patch) pending.delete(key);
+  };
+  emit(confirmed);
   try {
     const view = (await rpc.call("radar_settings_set", patch)) as RadarSettingsView;
+    settle();
     if (token === generation) emit({ view, error: "" });
     else scheduleReload(rpc);
   } catch (cause) {
-    if (token === generation && before !== null) emit({ view: before, error: "" });
+    settle();
+    emit(confirmed);
     scheduleReload(rpc);
     throw cause;
   }
@@ -145,23 +158,29 @@ function useSaveStatus(save: Ctx["save"]) {
       }, SAVED_MS);
     }
   }, []);
-  /** Resolves true when the change was saved. */
+  // A later keystroke or save owns the draft and feedback, even if this RPC finishes last.
+  const revision = useRef(0);
   const run = useCallback(
     async (patch: RadarSettingsPatch): Promise<boolean> => {
+      const request = ++revision.current;
       show({ kind: "saving", message: "" });
       try {
         await save(patch);
+        if (request !== revision.current) return false;
         show({ kind: "saved", message: "" });
         return true;
       } catch (cause) {
-        show({ kind: "error", message: errorText(cause) });
+        if (request === revision.current) show({ kind: "error", message: errorText(cause) });
         return false;
       }
     },
     [save, show],
   );
   const fail = useCallback((message: string) => show({ kind: "error", message }), [show]);
-  const clear = useCallback(() => show(IDLE), [show]);
+  const clear = useCallback(() => {
+    revision.current += 1;
+    show(IDLE);
+  }, [show]);
   return { status, run, fail, clear };
 }
 
@@ -171,8 +190,12 @@ function Card({ children }: { children: ReactNode }) {
   return <div className="radar-scard">{children}</div>;
 }
 
-function Group({ children }: { children: ReactNode }) {
-  return <div className="radar-sgroup">{children}</div>;
+function Group({ label, children }: { label: string; children: ReactNode }) {
+  return <div className="radar-sgroup" role="group" aria-label={label}>{children}</div>;
+}
+
+function describedBy(id: string, description: ReactNode, status: SaveStatus) {
+  return [description && `${id}-hint`, status.kind === "error" && `${id}-error`].filter(Boolean).join(" ") || undefined;
 }
 
 function Row(props: { id?: string; label: string; description?: ReactNode; status?: SaveStatus; stacked?: boolean; children?: ReactNode }) {
@@ -182,17 +205,17 @@ function Row(props: { id?: string; label: string; description?: ReactNode; statu
       <div className="radar-srow__text">
         <div className="radar-srow__head">
           {id === undefined ? <span className="radar-srow__label">{label}</span> : <label className="radar-srow__label" htmlFor={id}>{label}</label>}
-          <span className="radar-ssaved" role="status">{status.kind === "saved" ? "Saved" : ""}</span>
+          <span className="radar-ssaved" role="status">{status.kind === "saving" ? "Saving…" : status.kind === "saved" ? "Saved" : ""}</span>
         </div>
-        {description ? <p className="radar-srow__desc">{description}</p> : null}
-        {status.kind === "error" ? <p className="radar-srow__error" role="alert">{status.message}</p> : null}
+        {description ? <p id={id && `${id}-hint`} className="radar-srow__desc">{description}</p> : null}
+        {status.kind === "error" ? <p id={id && `${id}-error`} className="radar-srow__error" role="alert">{status.message}</p> : null}
       </div>
       {children === undefined ? null : <div className="radar-srow__control">{children}</div>}
     </div>
   );
 }
 
-function Pill({ tone, children }: { tone: "on" | "warn" | "off"; children: ReactNode }) {
+function Pill({ tone, children }: { tone: "on" | "warn"; children: ReactNode }) {
   return <span className={`radar-spill radar-spill--${tone}`}>{children}</span>;
 }
 
@@ -218,8 +241,9 @@ function SwitchRow(props: { ctx: Ctx; label: string; description?: ReactNode; ch
         role="switch"
         aria-checked={checked}
         className="radar-switch"
-        disabled={status.kind === "saving"}
-        onClick={() => void run(patch(!checked))}
+        aria-describedby={describedBy(id, description, status)}
+        aria-disabled={status.kind === "saving"}
+        onClick={() => { if (status.kind !== "saving") void run(patch(!checked)); }}
       />
     </Row>
   );
@@ -257,12 +281,13 @@ function TextRow(props: { ctx: Ctx; name: StringKey; label: string; description?
     placeholder,
     spellCheck: false,
     "aria-invalid": status.kind === "error",
+    "aria-describedby": describedBy(id, description, status),
     onBlur: commit,
   };
   const edit = (next: string) => {
     dirty.current = true;
     setDraft(next);
-    if (status.kind === "error") clear();
+    clear();
   };
   return (
     <Row id={id} label={label} description={description} status={status} stacked={multiline}>
@@ -325,11 +350,14 @@ function PresetRow(props: { ctx: Ctx; name: NumberKey; label: string; descriptio
     <Row id={id} label={label} description={description} status={status}>
       <select
         id={id}
+        aria-describedby={describedBy(id, description, status)}
         className="radar-sselect"
         value={custom ? CUSTOM_PRESET : String(value)}
         onChange={(event) => {
           const choice = event.target.value;
           if (choice === CUSTOM_PRESET) {
+            setDraft(String(value));
+            clear();
             setPickedCustom(true);
             return;
           }
@@ -349,13 +377,14 @@ function PresetRow(props: { ctx: Ctx; name: NumberKey; label: string; descriptio
             className="radar-sinput radar-sinput--number"
             aria-label={`${label} in ${unit}`}
             aria-invalid={status.kind === "error"}
+            aria-describedby={describedBy(id, description, status)}
             min={min}
             max={max}
             value={draft}
             onChange={(event) => {
               dirty.current = true;
               setDraft(event.target.value);
-              if (status.kind === "error") clear();
+              clear();
             }}
             onBlur={commit}
             onKeyDown={(event) => {
@@ -385,6 +414,7 @@ function ModelRow(props: {
   onSave: (next: Picked | null) => Promise<void>;
 }) {
   const { label, description, current, initial, chooseLabel, custom, onSave } = props;
+  const trigger = useRef<HTMLButtonElement>(null);
   const [editing, setEditing] = useState(false);
   const [status, setStatus] = useState<SaveStatus>(IDLE);
   const [draft, setDraft] = useState<ExperimentalProviderModelPickerValue>({ providerId: "", model: "", reasoningLevel: "medium" });
@@ -404,6 +434,9 @@ function ModelRow(props: {
       await onSave(next);
       if (!mounted.current) return;
       setEditing(false);
+      requestAnimationFrame(() => {
+        if (document.activeElement === document.body) trigger.current?.focus();
+      });
       setStatus({ kind: "saved", message: "" });
       timer.current = setTimeout(() => {
         if (mounted.current) setStatus(IDLE);
@@ -420,7 +453,7 @@ function ModelRow(props: {
         label={label}
         description={
           <>
-            {custom !== undefined ? <span className="radar-mono">{custom}</span> : (current ?? "Use BB default")}
+            {custom !== undefined ? <span className="radar-mono">{custom}</span> : (current ?? "BB default")}
             {description ? <span className="radar-srow__more">{description}</span> : null}
           </>
         }
@@ -430,8 +463,13 @@ function ModelRow(props: {
           type="button"
           className="radar-btn"
           disabled={saving}
+          ref={trigger}
           aria-expanded={editing}
           onClick={() => {
+            if (editing) {
+              setEditing(false);
+              return;
+            }
             setDraft({
               providerId: initial?.providerId ?? "",
               model: initial?.model ?? "",
@@ -455,7 +493,7 @@ function ModelRow(props: {
           >
             Save
           </button>
-          <button type="button" className="radar-btn" disabled={saving} onClick={() => setEditing(false)}>Cancel</button>
+          <button type="button" className="radar-btn" disabled={saving} onClick={() => { setEditing(false); trigger.current?.focus(); }}>Cancel</button>
         </div>
       ) : null}
     </>
@@ -497,42 +535,43 @@ function SourcesBody({ ctx }: { ctx: Ctx }) {
       {view.migratedThisBoot ? (
         <p className="radar-sinfo">Existing settings were migrated here. Reload Radar once to hide the legacy Configuration block above.</p>
       ) : null}
-      <Row label="GitHub" description="github.com via gh">
+      <Row label="GitHub" description="Sign in on the BB host with gh auth login.">
         <Pill tone="on">On</Pill>
       </Row>
       <SwitchRow
         ctx={ctx}
         label="Delta"
-        description={delta !== null && settings.deltaEnabled ? `${delta.repo} on ${delta.host} via dt` : "A Delta repository, read with dt."}
+        description={delta !== null && settings.deltaEnabled ? `${delta.repo} on ${delta.host} via dt` : "Read PRs and issues with dt."}
         checked={settings.deltaEnabled}
         patch={(on) => ({ deltaEnabled: on })}
-        before={!settings.deltaEnabled ? <Pill tone="off">Off</Pill> : delta !== null ? <Pill tone="on">On</Pill> : <Pill tone="warn">Needs setup</Pill>}
+        before={settings.deltaEnabled && !delta ? <Pill tone="warn">Needs setup</Pill> : null}
       />
       {settings.deltaEnabled ? (
-        <Group>
+        <Group label="Delta">
           <TextRow ctx={ctx} name="deltaHost" label="Host" placeholder="delta.shopify.io" />
           <TextRow ctx={ctx} name="deltaRepo" label="Repository" placeholder="owner/name" />
+          <Notes items={deltaProblems} alert />
+          <Notes items={deltaTodo} />
           <TextRow
             ctx={ctx}
             name="deltaCheckout"
             label="Rebase checkout"
             placeholder="/path/to/local/checkout"
-            description="Local checkout for clean git replay rebases; worktree stays untouched."
+            description="Optional. Enables rebasing without changing your worktree."
             mono
           />
-          <Notes items={deltaProblems} alert />
-          <Notes items={deltaTodo} />
         </Group>
       ) : null}
       <SwitchRow
         ctx={ctx}
         label="Gitstream history"
-        description="Read-only history for legacy Gitstream PRs."
+        description="Browse older PRs with gs. Read-only."
+        before={settings.gitstreamHistory && !gitstream ? <Pill tone="warn">Needs setup</Pill> : null}
         checked={settings.gitstreamHistory}
         patch={(on) => ({ gitstreamHistory: on })}
       />
       {settings.gitstreamHistory ? (
-        <Group>
+        <Group label="Gitstream history">
           <TextRow ctx={ctx} name="gitstreamRepo" label="Repository" placeholder="owner/name" />
           <TextRow ctx={ctx} name="gitstreamWebUrl" label="Web URL" placeholder="https://meteorite.shopify.io" />
           <TextRow ctx={ctx} name="gitstreamLabel" label="Display name" placeholder="Gitstream" description="“history” is appended automatically." />
@@ -552,17 +591,18 @@ function ReviewsBody({ ctx }: { ctx: Ctx }) {
       <SwitchRow
         ctx={ctx}
         label="Auto Review"
-        description="Start a review thread when a new PR enters a review-requested lane. Runs in BB's personal workspace (up to 3 per refresh; drafts wait until ready)."
+        description="Start threads for new PRs in review-requested lanes. Drafts wait until ready."
         checked={settings.autoReview}
         patch={(on) => ({ autoReview: on })}
       />
       {settings.autoReview ? (
-        <Group>
+        <Group label="Auto Review">
+          <Notes items={["Up to 3 threads per refresh in BB’s personal workspace."]} />
           <ModelRow
             label="Auto Review model"
             current={choice.kind === "model" ? choice.label : null}
             custom={choice.kind === "custom" ? choice.raw : undefined}
-            description={choice.kind === "custom" ? "Not a provider/model, so Auto Review uses the BB default. Choose a model or use the BB default." : undefined}
+            description={choice.kind === "custom" ? "Unrecognized model. Using the BB default." : undefined}
             initial={choice.kind === "model" ? choice.value : null}
             chooseLabel="Choose model"
             onSave={(next) => ctx.save({ autoReviewModel: formatAutoReviewModel(next) })}
@@ -572,15 +612,15 @@ function ReviewsBody({ ctx }: { ctx: Ctx }) {
             name="autoReviewSkills"
             label="Auto Review skills"
             placeholder="Uses PR review skill"
-            description="Comma-separated skill names. First runs in the opening message."
+            description="Separate names with commas. The first runs in the opening message."
           />
         </Group>
       ) : null}
-      <TextRow ctx={ctx} name="reviewSection" label="Thread section" placeholder="Reviews" description="Sidebar section for new review threads. Leave blank for none." />
-      <TextRow ctx={ctx} name="reviewSkill" label="PR review skill" placeholder="None" description="Skill invoked for GitHub and Delta PR reviews." />
-      <TextRow ctx={ctx} name="triageSkill" label="Issue triage skill" placeholder="None" description="Skill invoked for issue triage threads." />
+      <TextRow ctx={ctx} name="reviewSection" label="Thread section" placeholder="No section" description="Where new reviews appear in the sidebar." />
+      <TextRow ctx={ctx} name="reviewSkill" label="PR review skill" placeholder="None" description="For GitHub and Delta." />
+      <TextRow ctx={ctx} name="triageSkill" label="Issue triage skill" placeholder="None" />
       {settings.gitstreamHistory ? (
-        <TextRow ctx={ctx} name="gitstreamReviewSkill" label="Gitstream review skill" placeholder="None" description="Skill invoked for Gitstream history PR reviews." />
+        <TextRow ctx={ctx} name="gitstreamReviewSkill" label="Gitstream review skill" placeholder="None" />
       ) : null}
     </Card>
   );
@@ -592,7 +632,7 @@ function AiFocusBody({ ctx }: { ctx: Ctx }) {
   return (
     <Card>
       <ModelRow
-        label="Model"
+        label="Model for lane drafting and Focus"
         current={override === null ? null : modelLabel(override)}
         description={view.aiDetail}
         initial={override}
@@ -602,7 +642,7 @@ function AiFocusBody({ ctx }: { ctx: Ctx }) {
           await refreshNow();
         }}
       />
-      <TextRow ctx={ctx} name="areaRepo" label="Area monorepo" placeholder="owner/name" description="Monorepo whose //path labels become Focus areas." />
+      <TextRow ctx={ctx} name="areaRepo" label="Area monorepo" placeholder="owner/name" description="Use //path labels as Focus areas." />
       <TextRow ctx={ctx} name="draftNotes" label="Lane drafting notes" placeholder="Describe your repos, teams, and label conventions…" multiline />
     </Card>
   );
@@ -615,21 +655,21 @@ function SlackBody({ ctx }: { ctx: Ctx }) {
     <Card>
       <SwitchRow
         ctx={ctx}
-        label="Enable Slack context"
-        description="Follows public channels only and never posts without confirmation."
+        label="Summarize linked threads"
+        description="Find open PRs and issues in public channels. Posting requires confirmation."
         checked={settings.slackEnabled}
         patch={(on) => ({ slackEnabled: on })}
         before={settings.slackEnabled && missing.length > 0 ? <Pill tone="warn">Needs setup</Pill> : null}
       />
       {settings.slackEnabled ? (
-        <Group>
+        <Group label="Slack context">
           <TextRow ctx={ctx} name="slackMcpUrl" label="MCP endpoint" placeholder="https://tool-gateway.shopify.io/mcp" />
           <TextRow
             ctx={ctx}
             name="slackTokenCommand"
             label="Token command"
             placeholder="dev tokens get tool_gateway/personal"
-            description="Runs without a shell; last stdout line is used as the bearer token."
+            description="Enter a command, not a token. Runs without a shell and uses the last line of output."
             mono
           />
           <PresetRow ctx={ctx} name="slackSweepMinutes" label="Sweep interval" presets={SLACK_SWEEP_PRESETS} unit="minutes" min={10} max={1440} />
@@ -646,18 +686,18 @@ function AdvancedBody({ ctx }: { ctx: Ctx }) {
   const customized = countAdvancedOverrides(ctx.settings);
   return (
     <Card>
-      <PresetRow ctx={ctx} name="refreshSeconds" label="Refresh interval" description="How often Radar polls every lane." presets={REFRESH_PRESETS} unit="seconds" min={30} />
+      <PresetRow ctx={ctx} name="refreshSeconds" label="Refresh interval" presets={REFRESH_PRESETS} unit="seconds" min={30} />
       <PresetRow
         ctx={ctx}
         name="maxAgeDays"
         label="Maximum item age"
-        description="Hide items not updated within this time, in every lane."
+        description="Measured from the last update."
         presets={MAX_AGE_PRESETS}
         unit="days"
         min={0}
         max={3650}
       />
-      <button type="button" className="radar-sdisclosure" aria-expanded={open} aria-controls={panelId} onClick={() => setOpen((value) => !value)}>
+      <button type="button" className="radar-sdisclosure" aria-expanded={open} aria-controls={open ? panelId : undefined} onClick={() => setOpen((value) => !value)}>
         <span className="radar-sdisclosure__chevron" aria-hidden="true" />
         <span>Advanced</span>
         {customized > 0 ? <span className="radar-sbadge">{customized} customized</span> : null}
@@ -670,7 +710,7 @@ function AdvancedBody({ ctx }: { ctx: Ctx }) {
           <TextRow ctx={ctx} name="gsPath" label="Gitstream CLI" placeholder="gs" mono />
           <h4 className="radar-ssub">Labels</h4>
           <TextRow ctx={ctx} name="deltaLabel" label="Delta display name" placeholder="Delta" />
-          <h4 className="radar-ssub">AI fallback (for BB builds without configured providers)</h4>
+          <h4 className="radar-ssub">AI fallback for BB builds without the completion API</h4>
           <TextRow ctx={ctx} name="aiBaseUrl" label="Endpoint URL" placeholder="https://proxy.shopify.ai" />
           <TextRow ctx={ctx} name="aiKeyEnv" label="API key env var" placeholder="SHOPIFY_PROXY_KEY" mono />
           <TextRow ctx={ctx} name="aiModel" label="Fallback model" placeholder="claude-sonnet-4-6" mono />
@@ -698,9 +738,9 @@ export function AdvancedSettings() {
 
 /** The registrations, in page order; app.tsx hands each to `app.slots.settingsSection`. */
 export const SETTINGS_SECTIONS = [
-  { id: "sources", title: "Sources", description: "Code hosts Radar polls for pull requests and issues.", component: SourcesSettings },
-  { id: "reviews", title: "Reviews", description: "Review threads, skills, and automatic PR reviews.", component: ReviewsSettings },
-  { id: "ai-focus", title: "AI & focus", description: "Model and context used to draft lanes and filter by focus.", component: AiFocusSettings },
-  { id: "slack", title: "Slack context", description: "Summarize public Slack threads that link to your open PRs and issues.", component: SlackSettings },
-  { id: "advanced", title: "Refresh & advanced", description: "Polling cadence, retention, and power-user overrides.", component: AdvancedSettings },
+  { id: "sources", title: "Sources", component: SourcesSettings },
+  { id: "advanced", title: "Refresh & advanced", component: AdvancedSettings },
+  { id: "reviews", title: "Reviews", component: ReviewsSettings },
+  { id: "slack", title: "Slack context", component: SlackSettings },
+  { id: "ai-focus", title: "AI & focus", component: AiFocusSettings },
 ] as const;
